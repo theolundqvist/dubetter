@@ -97,6 +97,8 @@ pub(super) struct Inspection {
     pub meta: Metadata,
     pub stamp: Stamp,
     pub owner: libc::uid_t,
+    pub modified: (i64, i64),
+    pub changed: (i64, i64),
 }
 
 pub(super) fn stamp(root: &OwnedFd, mount: Mount, relative: &[u8]) -> io::Result<Stamp> {
@@ -181,6 +183,8 @@ pub(super) fn inspect<const BIRTH: bool>(fd: RawFd, name: &CStr) -> io::Result<I
                 meta,
                 stamp,
                 owner: s.stx_uid,
+                modified: (s.stx_mtime.tv_sec, i64::from(s.stx_mtime.tv_nsec)),
+                changed: (s.stx_ctime.tv_sec, i64::from(s.stx_ctime.tv_nsec)),
             });
         }
         let error = io::Error::last_os_error();
@@ -229,6 +233,8 @@ pub(super) fn inspect<const BIRTH: bool>(fd: RawFd, name: &CStr) -> io::Result<I
         meta,
         stamp,
         owner: s.st_uid,
+        modified: (s.st_mtime, s.st_mtime_nsec),
+        changed: (s.st_ctime, s.st_ctime_nsec),
     })
 }
 
@@ -252,9 +258,15 @@ pub(super) fn child(
 /// Read-only folders, such as Go's module cache, refuse to give up their contents.
 pub(super) fn make_writable(fd: &OwnedFd) -> io::Result<()> {
     let access = libc::W_OK | libc::X_OK;
-    if unsafe { libc::faccessat(fd.as_raw_fd(), c".".as_ptr(), access, 0) } != 0
-        && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0
-    {
+    if unsafe { libc::faccessat(fd.as_raw_fd(), c".".as_ptr(), access, 0) } == 0 {
+        return Ok(());
+    }
+    let mut stat = MaybeUninit::uninit();
+    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mode = unsafe { stat.assume_init() }.st_mode & 0o7777;
+    if unsafe { libc::fchmod(fd.as_raw_fd(), mode | libc::S_IWUSR | libc::S_IXUSR) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

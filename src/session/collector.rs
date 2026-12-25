@@ -309,8 +309,11 @@ impl Session {
             marks.push(Mark { path, stamp });
         }
         pending.retain(|p| !marks.iter().any(|m| p.relative().starts_with(m.relative())));
-        if marks.len() + pending.len() > LIMIT {
-            return Err(changed());
+        if marks.len() + pending.len() + saved.deleting.len() > LIMIT {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "500 paths max, including the running cleanup",
+            ));
         }
         marks.extend(pending);
         saved.marks = marks;

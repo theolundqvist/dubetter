@@ -106,7 +106,7 @@ The review opens at once, using the sizes from the last scan. DuBetter checks ea
 
 **At zero, the map closes the gap and permanent deletion continues in the background.** You can keep browsing, collect more for the next cleanup, or quit. The map shows the expected result, not a promise of freed space. The free-space counter uses the disk’s actual reading, which can include unrelated changes.
 
-If cleanup stops, DuBetter shows what happened without interrupting navigation. Reopen the same folder to see any unread result. Everything in a folder when you confirm is part of the approval, even if it arrived after the scan. Files created later are kept. Review what remains in the collector before trying again.
+If cleanup stops, DuBetter shows what happened without interrupting navigation. Reopen the same folder to see any unread result. Everything in a folder when you confirm is part of the approval, even if it arrived after the scan. Files created or moved in later are kept. Review what remains in the collector before trying again.
 
 Set `DUBETTER_REDUCE_MOTION=1` to skip terminal animations. The browser follows the system’s reduced motion preference. Neither changes the cancellation window.
 

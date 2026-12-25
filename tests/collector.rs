@@ -297,10 +297,14 @@ fn one_stubborn_item_never_stops_the_rest() {
     let mode = |path: &Path, mode| {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     };
-    for dir in ["a", "b/locked", "b/readonly", "c"] {
+    for dir in ["a", "b/locked", "b/readonly", "c", "d"] {
         fs::create_dir_all(root.join(dir)).unwrap();
         fs::write(root.join(dir).join("file"), "approved").unwrap();
     }
+    fs::hard_link(root.join("d/file"), root.join("d/linked")).unwrap();
+    fs::write(tmp.path().join("tax.pdf"), "moved in later").unwrap();
+    fs::create_dir(tmp.path().join("folder")).unwrap();
+    fs::write(tmp.path().join("folder/inside"), "moved in later").unwrap();
     mode(&root.join("b/locked"), 0o000);
     mode(&root.join("b/readonly"), 0o555);
     let browser = Browser::open(&root);
@@ -317,6 +321,8 @@ fn one_stubborn_item_never_stops_the_rest() {
     let delete = browser.confirm_path(plan["ticket"].as_str().unwrap());
     fs::write(root.join("a/file"), "changed after approval").unwrap();
     fs::write(root.join("c/new"), "created after approval").unwrap();
+    fs::rename(tmp.path().join("tax.pdf"), root.join("d/tax.pdf")).unwrap();
+    fs::rename(tmp.path().join("folder"), root.join("d/folder")).unwrap();
     thread::sleep(Duration::from_secs(3));
     browser.request("POST", &delete, 202);
     let receipt = browser.receipt();
@@ -324,12 +330,14 @@ fn one_stubborn_item_never_stops_the_rest() {
     assert_eq!(receipt["success"], false);
     let detail = receipt["detail"].as_str().unwrap();
     assert!(detail.contains("b/locked\nPermission denied"), "{detail}");
-    assert!(detail.contains("c/new\nCreated after"), "{detail}");
+    assert!(detail.contains("c/new\nAdded after"), "{detail}");
     assert!(!root.join("a").exists() && !root.join("b/readonly").exists());
     assert!(!root.join("c/file").exists() && root.join("c/new").exists());
     assert!(root.join("b/locked/file").exists());
+    assert!(root.join("d/tax.pdf").exists() && root.join("d/folder/inside").exists());
+    assert!(!root.join("d/file").exists() && !root.join("d/linked").exists());
     let saved = Browser::open(&root).request("GET", "saved", 200);
-    assert_eq!(saved.as_array().unwrap().len(), 2);
+    assert_eq!(saved.as_array().unwrap().len(), 3);
 }
 
 #[test]
@@ -471,7 +479,7 @@ fn cleanup_keeps_files_created_after_approval_and_never_follows_a_link() {
         rejected["detail"]
             .as_str()
             .unwrap()
-            .contains("Created after you confirmed")
+            .contains("Added after you confirmed")
     );
     assert!(!folder.join("nested/data").exists() && folder.join("nested/new").exists());
     assert_eq!(

@@ -2,6 +2,7 @@ use super::os::{self, Directory, Mount};
 use crate::{model::Entry, session::Session};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read};
@@ -124,6 +125,8 @@ struct Walk<'a> {
     kept: usize,
     failed: usize,
     detail: String,
+    /// Removing one hard link updates the change time of the others.
+    unlinked: HashSet<u64>,
 }
 
 impl Walk<'_> {
@@ -146,10 +149,17 @@ impl Walk<'_> {
     }
 
     /// Returns whether the item is gone. A failure never stops its siblings.
-    fn remove(&mut self, parent: &OwnedFd, name: &CStr, inode: Option<u64>, depth: usize) -> bool {
+    fn remove(
+        &mut self,
+        parent: &OwnedFd,
+        name: &CStr,
+        inode: Option<u64>,
+        touched: bool,
+        depth: usize,
+    ) -> bool {
         self.path.push(OsStr::from_bytes(name.to_bytes()));
         let gone = self
-            .try_remove(parent, name, inode, depth)
+            .try_remove(parent, name, inode, touched, depth)
             .unwrap_or_else(|error| {
                 let gone = error.raw_os_error() == Some(libc::ENOENT);
                 if !gone {
@@ -166,6 +176,7 @@ impl Walk<'_> {
         parent: &OwnedFd,
         name: &CStr,
         inode: Option<u64>,
+        touched: bool,
         depth: usize,
     ) -> io::Result<bool> {
         let item = os::inspect::<true>(parent.as_raw_fd(), name)?;
@@ -176,8 +187,10 @@ impl Walk<'_> {
             self.keep(&reason);
             return Ok(false);
         }
-        if item.stamp.created > self.approved {
-            self.fail("Created after you confirmed.");
+        // A moved file keeps its creation time, but moving it updates its change time and the folder.
+        let late = item.stamp.created > self.approved || (touched && item.changed > self.approved);
+        if late && !self.unlinked.contains(&item.meta.inode) {
+            self.fail("Added after you confirmed.");
             return Ok(false);
         }
         let mut names = Vec::new();
@@ -195,8 +208,9 @@ impl Walk<'_> {
                 }
             }
             drop(reader);
+            let touched = os::inspect::<false>(fd.as_raw_fd(), c"")?.modified > self.approved;
             let count = names.len();
-            names.retain(|child| self.remove(&fd, child, None, depth + 1));
+            names.retain(|child| self.remove(&fd, child, None, touched, depth + 1));
             if names.len() < count {
                 self.retire_children(&names);
                 return Ok(false);
@@ -207,6 +221,9 @@ impl Walk<'_> {
             let error = io::Error::last_os_error();
             self.retire_children(&names);
             return Err(error);
+        }
+        if item.meta.linked && !item.meta.dir {
+            self.unlinked.insert(item.meta.inode);
         }
         self.entries += 1;
         Ok(true)
@@ -268,7 +285,7 @@ impl Target {
             Ok(fd)
         });
         let gone = match parent {
-            Ok(parent) => walk.remove(&parent, &self.name, Some(self.inode), 0),
+            Ok(parent) => walk.remove(&parent, &self.name, Some(self.inode), false, 0),
             Err(error) => {
                 walk.path = path.to_owned();
                 walk.fail(&reason(&error));
@@ -366,6 +383,7 @@ impl Plan {
             kept: 0,
             failed: 0,
             detail: String::new(),
+            unlinked: HashSet::new(),
         };
         let mut deleted = 0;
         for target in &self.targets {
