@@ -1698,8 +1698,12 @@ fn supports_graphics() -> bool {
 static STOP: AtomicBool = AtomicBool::new(false);
 
 #[cfg(not(target_arch = "wasm32"))]
-extern "C" fn stop(_: libc::c_int) {
+extern "C" fn stop(signal: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
+    if signal == libc::SIGHUP {
+        // crossterm's poll never returns once the terminal is gone, so SIGALRM ends the process.
+        unsafe { libc::alarm(1) };
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1714,7 +1718,7 @@ impl Terminal {
         STOP.store(false, Ordering::Relaxed);
         terminal::enable_raw_mode()?;
         let handlers = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP].map(|signal| {
-            // The handler only sets an atomic. Restore termios from the event loop, not a signal.
+            // Restore termios from the event loop, not a signal.
             (signal, unsafe {
                 libc::signal(signal, stop as *const () as libc::sighandler_t)
             })
