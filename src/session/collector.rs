@@ -30,6 +30,27 @@ impl Mark {
 struct Saved {
     root: Vec<u8>,
     marks: Vec<Mark>,
+    /// Approved items a cleanup is still removing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deleting: Vec<Mark>,
+}
+
+impl Saved {
+    /// Returns whatever a cleanup left behind to the collector.
+    fn reclaim(&mut self) {
+        for mark in std::mem::take(&mut self.deleting) {
+            if self.marks.len() < LIMIT
+                && !self
+                    .marks
+                    .iter()
+                    .any(|m| mark.relative().starts_with(m.relative()))
+            {
+                self.marks
+                    .retain(|m| !m.relative().starts_with(mark.relative()));
+                self.marks.push(mark);
+            }
+        }
+    }
 }
 
 struct StateFile {
@@ -93,6 +114,7 @@ impl StateFile {
                 return Ok(Saved {
                     root: root.to_vec(),
                     marks: Vec::new(),
+                    deleting: Vec::new(),
                 });
             }
             result => result?,
@@ -106,7 +128,7 @@ impl StateFile {
             return Err(io::Error::other("unsafe collector file"));
         }
         let saved: Saved = serde_json::from_reader(io::BufReader::new(file))?;
-        if saved.root != root || saved.marks.len() > LIMIT {
+        if saved.root != root || saved.marks.len() > LIMIT || saved.deleting.len() > LIMIT {
             return Err(io::Error::new(ErrorKind::InvalidData, "invalid collector"));
         }
         Ok(saved)
@@ -135,11 +157,51 @@ impl StateFile {
 }
 
 impl Session {
+    /// Items belong to a cleanup only while its lock is held, even if it was interrupted.
+    fn read_saved(&self, file: &StateFile) -> io::Result<Saved> {
+        let mut saved = file.read(&self.root)?;
+        if !saved.deleting.is_empty()
+            && !matches!(self.cleanup_status()?, super::cleanup::Status::Running)
+        {
+            saved.reclaim();
+        }
+        Ok(saved)
+    }
+
     fn read_marks(&self) -> io::Result<Vec<Mark>> {
         match StateFile::open(&self.root, false)? {
-            Some(file) => Ok(file.read(&self.root)?.marks),
+            Some(file) => Ok(self.read_saved(&file)?.marks),
             None => Ok(Vec::new()),
         }
+    }
+
+    pub(crate) fn begin_cleanup(&mut self, ids: &[u32], paths: &[Vec<u8>]) -> io::Result<()> {
+        let file = StateFile::open(&self.root, true)?.unwrap();
+        let mut saved = file.read(&self.root)?;
+        if !saved.deleting.is_empty() {
+            // The previous cleanup was interrupted.
+            saved.reclaim();
+            file.write(&saved)?;
+        }
+        self.check_saved(ids)?;
+        let (deleting, marks): (Vec<_>, Vec<_>) = saved
+            .marks
+            .into_iter()
+            .partition(|m| paths.contains(&m.path));
+        if deleting.len() != paths.len() {
+            return Err(changed());
+        }
+        saved.deleting = deleting;
+        saved.marks = marks;
+        file.write(&saved)
+    }
+
+    pub(crate) fn finish_cleanup(&mut self, removed: &[Vec<u8>]) -> io::Result<()> {
+        let file = StateFile::open(&self.root, true)?.unwrap();
+        let mut saved = file.read(&self.root)?;
+        saved.deleting.retain(|m| !removed.contains(&m.path));
+        saved.reclaim();
+        file.write(&saved)
     }
 
     pub(super) fn selected(&mut self, ids: Vec<u32>) -> io::Result<Vec<(Entry, Vec<u8>)>> {
@@ -191,9 +253,6 @@ impl Session {
     }
 
     pub fn saved(&mut self) -> io::Result<Vec<Entry>> {
-        if matches!(self.cleanup_status()?, super::cleanup::Status::Running) {
-            return Ok(Vec::new());
-        }
         let marks = self.read_marks()?;
         self.shown.clear();
         let (entries, pending) = self.restore(marks)?;
@@ -202,17 +261,11 @@ impl Session {
     }
 
     pub fn save(&mut self, ids: Vec<u32>) -> io::Result<Vec<Entry>> {
-        let _guard = self.edit_guard()?;
         self.update_marks(ids, true)
     }
 
     pub fn save_visible(&mut self, ids: Vec<u32>) -> io::Result<Vec<Entry>> {
-        let _guard = self.edit_guard()?;
         self.update_marks(ids, false)
-    }
-
-    pub(crate) fn save_remaining(&mut self, ids: Vec<u32>) -> io::Result<()> {
-        self.update_marks(ids, true).map(drop)
     }
 
     fn update_marks(&mut self, mut ids: Vec<u32>, clear: bool) -> io::Result<Vec<Entry>> {
@@ -220,7 +273,7 @@ impl Session {
             return Err(changed());
         }
         let file = StateFile::open(&self.root, true)?.unwrap();
-        let mut saved = file.read(&self.root)?;
+        let mut saved = self.read_saved(&file)?;
         if clear && ids.is_empty() {
             saved.marks.clear();
             file.write(&saved)?;

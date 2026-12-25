@@ -204,15 +204,6 @@ impl Session {
         Ok(None)
     }
 
-    pub(super) fn edit_guard(&self) -> io::Result<File> {
-        let file = self.job_file("cleanup", true)?;
-        file.try_lock_shared().map_err(|e| match e {
-            TryLockError::WouldBlock => busy(),
-            TryLockError::Error(e) => e,
-        })?;
-        Ok(file)
-    }
-
     pub fn cleanup_status(&self) -> io::Result<Status> {
         let file = match self.job_file("cleanup", false) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Status::Idle),
@@ -332,6 +323,10 @@ pub(crate) fn worker(
             .into(),
     };
     record(&mut file, &receipt)?;
+    if let Err(e) = plan.begin(&mut scan) {
+        file.set_len(0)?;
+        return reply::<()>(input.get_mut(), Err(e));
+    }
     if let Err(e) = scan.call::<()>(Request::Hide) {
         file.set_len(0)?;
         return reply::<()>(input.get_mut(), Err(e));
@@ -340,22 +335,13 @@ pub(crate) fn worker(
     let _ = reply(input.get_mut(), Ok(()));
     drop(input);
     let outcome = plan.execute(&mut scan);
-    let retired = outcome.as_ref().map_or(0, |result| result.retired);
+    receipt.success = outcome.success;
+    receipt.message = outcome.message;
+    receipt.detail = outcome.detail;
     let mut renewal = None;
-    let settled = scan.call::<()>(Request::Settle(retired));
-    let refresh = match outcome {
-        Ok(outcome) => {
-            receipt.success = outcome.success;
-            receipt.message = outcome.message;
-            receipt.detail = outcome.detail;
-            settled.and_then(|()| scan.rebuild())
-        }
-        Err(error) => {
-            receipt.message = "Nothing deleted · review changes".into();
-            receipt.detail = cleanup::reason(&error);
-            settled.map(|()| None)
-        }
-    };
+    let refresh = scan
+        .call::<()>(Request::Settle(outcome.removed))
+        .and_then(|()| scan.rebuild());
     match refresh {
         Ok(pending) => renewal = pending,
         Err(e) => {

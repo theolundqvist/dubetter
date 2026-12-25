@@ -76,12 +76,10 @@ impl<'a> Handoff<'a> {
         Self { store, id }
     }
 
-    pub fn finish(self, removed: usize) {
+    pub fn finish(self, removed: Vec<Vec<u8>>) {
         let previews = &mut self.store.lock().unwrap().previews;
-        let paths = previews.running.remove(&self.id).unwrap();
-        if removed < paths.len() {
-            previews.change(self.id, &Paths::from(&paths[..removed]));
-        }
+        previews.running.remove(&self.id);
+        previews.change(self.id, &Paths::from(removed));
     }
 }
 

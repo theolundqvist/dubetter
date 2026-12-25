@@ -84,7 +84,7 @@ pub(crate) struct Stamp {
     device: libc::dev_t,
     inode: u64,
     pub(super) kind: libc::mode_t,
-    created: (i64, i64),
+    pub(super) created: (i64, i64),
 }
 
 impl Stamp {
@@ -97,8 +97,6 @@ pub(super) struct Inspection {
     pub meta: Metadata,
     pub stamp: Stamp,
     pub owner: libc::uid_t,
-    pub size: u64,
-    pub nanos: i64,
 }
 
 pub(super) fn stamp(root: &OwnedFd, mount: Mount, relative: &[u8]) -> io::Result<Stamp> {
@@ -183,8 +181,6 @@ pub(super) fn inspect<const BIRTH: bool>(fd: RawFd, name: &CStr) -> io::Result<I
                 meta,
                 stamp,
                 owner: s.stx_uid,
-                size: s.stx_size,
-                nanos: i64::from(s.stx_mtime.tv_nsec),
             });
         }
         let error = io::Error::last_os_error();
@@ -233,8 +229,6 @@ pub(super) fn inspect<const BIRTH: bool>(fd: RawFd, name: &CStr) -> io::Result<I
         meta,
         stamp,
         owner: s.st_uid,
-        size: s.st_size as u64,
-        nanos: s.st_mtime_nsec,
     })
 }
 
@@ -253,6 +247,17 @@ pub(super) fn child(
         ));
     }
     Ok(fd)
+}
+
+/// Read-only folders, such as Go's module cache, refuse to give up their contents.
+pub(super) fn make_writable(fd: &OwnedFd) -> io::Result<()> {
+    let access = libc::W_OK | libc::X_OK;
+    if unsafe { libc::faccessat(fd.as_raw_fd(), c".".as_ptr(), access, 0) } != 0
+        && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(super) struct Directory(NonNull<libc::DIR>);

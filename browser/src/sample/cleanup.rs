@@ -32,7 +32,6 @@ impl Preparation {
         }
         let mut review = Review {
             bytes: 0,
-            changes: Default::default(),
             kept: Default::default(),
             protected: 0,
             removing: 0,

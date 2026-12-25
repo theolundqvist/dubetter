@@ -278,10 +278,6 @@ impl App {
     }
 
     fn start_selection(&mut self) -> bool {
-        if self.deleting {
-            self.notify("Cleanup in progress · keep browsing");
-            return false;
-        }
         if self.anchor.is_some() {
             return true;
         }
@@ -857,10 +853,6 @@ impl App {
     }
 
     fn collect(&mut self, toggle: bool) -> io::Result<()> {
-        if self.deleting {
-            self.notify("Cleanup in progress · keep browsing");
-            return Ok(());
-        }
         let range = self.selection();
         self.anchor = None;
         if !self.marks_loaded {
@@ -959,7 +951,7 @@ impl App {
 
     fn begin_delete(&mut self) {
         if self.deleting {
-            self.notify("Cleanup in progress · keep browsing");
+            self.notify("Cleanup in progress · delete these when it finishes");
             return;
         }
         if !self.marks_loaded {
@@ -1068,8 +1060,6 @@ impl App {
             Ok(Status::Running) if was_running => return false,
             Ok(Status::Running) => {
                 self.outcome = None;
-                self.marks.clear();
-                self.marks_loaded = true;
             }
             Ok(Status::Finished(receipt)) => {
                 self.outcome = Some(Outcome {
@@ -1088,9 +1078,7 @@ impl App {
                 Err(error) => self.notify(format!("Cannot update view: {error}")),
             }
         }
-        if !self.deleting {
-            self.restore_marks();
-        }
+        self.restore_marks();
         true
     }
 
@@ -1462,7 +1450,6 @@ impl App {
                     self.notify("No cleanup result yet");
                 }
             }
-            Char('c' | 'C') if self.deleting => self.notify("Cleanup in progress · keep browsing"),
             Char('c' | 'C') => {
                 if !self.marks_loaded {
                     self.restore_marks();
@@ -1476,9 +1463,7 @@ impl App {
             Char('d' | 'D') => self.begin_delete(),
             Enter => self.open()?,
             Left | Esc | Char('h') if self.review => self.review = false,
-            Char('x' | 'X')
-                if self.review && !self.deleting && self.marks_loaded && !self.marks.is_empty() =>
-            {
+            Char('x' | 'X') if self.review && self.marks_loaded && !self.marks.is_empty() => {
                 if self.save_marks(None, Phase::Undo) {
                     self.notify("List cleared · files stay on disk");
                 }

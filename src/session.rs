@@ -38,7 +38,7 @@ enum Request {
     CancelTimeline,
     Stage(Vec<Vec<u8>>),
     Hide,
-    Settle(usize),
+    Settle(Vec<Vec<u8>>),
     Collect(Vec<u32>),
     Selected(Vec<u32>),
     Resolve(Vec<Vec<u8>>),
@@ -110,7 +110,7 @@ fn private_dir() -> io::Result<PathBuf> {
 
 fn endpoint(dir: &Path, root: &Path, id: (u64, u64)) -> PathBuf {
     let mut key = DefaultHasher::new();
-    const INDEX_PROTOCOL: &str = "0.11.0";
+    const INDEX_PROTOCOL: &str = "0.14.0";
     (INDEX_PROTOCOL, root, id).hash(&mut key);
     dir.join(format!("{:016x}.sock", key.finish()))
 }
@@ -432,10 +432,15 @@ fn serve(stream: UnixStream, shared: &Mutex<Store>) -> io::Result<()> {
                 handoff = Some(preview::Handoff::begin(shared, paths));
                 reply(out, Ok(()))?;
             }
-            Request::Settle(removed) => {
+            Request::Settle(mut removed) => {
                 let Some(job) = handoff.take() else {
                     return reply::<()>(out, Err(io::Error::other("No active cleanup")));
                 };
+                if !relative.is_empty() {
+                    for path in &mut removed {
+                        path.splice(..0, relative.iter().chain(b"/").copied());
+                    }
+                }
                 job.finish(removed);
                 reply(out, Ok(()))?;
             }

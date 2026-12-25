@@ -102,11 +102,11 @@ Collecting a folder replaces its collected children. The signed change shows how
 
 **Delete permanently.** Press `d` or choose Delete. Review the paths and the allocated size of the items that can be removed. Press Enter or choose **Delete in 3s** to confirm. Esc cancels during the countdown.
 
-DuBetter skips protected locations, other users’ files and folders, special files such as sockets, and mount points. In a **partial** folder it deletes eligible contents but keeps the protected items and the folders leading to them. Other selections can still be deleted. The review shows what stays and why. If nothing can be deleted, there’s no countdown. Kept and partially cleaned selections stay in the collector.
+The review opens at once, using the sizes from the last scan. DuBetter checks each item just before removing it. It keeps protected locations, other users’ files and folders, special files such as sockets, and mount points, along with the folders leading to them. One item that can’t be removed never stops the rest. Anything kept returns to the collector, and the result says what stayed and why.
 
-**At zero, the map closes the gap and permanent deletion continues in the background.** You can keep browsing or quit. The map shows the expected result, not a promise of freed space. The free-space counter uses the disk’s actual reading, which can include unrelated changes.
+**At zero, the map closes the gap and permanent deletion continues in the background.** You can keep browsing, collect more for the next cleanup, or quit. The map shows the expected result, not a promise of freed space. The free-space counter uses the disk’s actual reading, which can include unrelated changes.
 
-If cleanup stops, DuBetter shows what happened without interrupting navigation. Reopen the same folder to see any unread result. Files created during cleanup aren’t part of the approval. Review what remains in the collector before trying again.
+If cleanup stops, DuBetter shows what happened without interrupting navigation. Reopen the same folder to see any unread result. Everything in a folder when you confirm is part of the approval, even if it arrived after the scan. Files created later are kept. Review what remains in the collector before trying again.
 
 Set `DUBETTER_REDUCE_MOTION=1` to skip terminal animations. The browser follows the system’s reduced motion preference. Neither changes the cancellation window.
 

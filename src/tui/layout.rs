@@ -877,7 +877,7 @@ impl Layout {
         if app.review {
             let heading = format!("Collector  ·  {}", count(app.marks.len() as u64, "path"));
             c.title(x, self.top, area.w, &heading, INK);
-            if app.deleting || app.reviewing_delete() {
+            if app.reviewing_delete() {
                 return;
             }
             let y = self.top + if self.spacious { 2 } else { 1 };
@@ -1209,10 +1209,7 @@ impl Layout {
         for entry in &app.marks {
             let path = entry.path.as_str();
             let kept = review.kept.get(&entry.id);
-            let partial = kept.and_then(|k| k.partial.as_deref());
-            let (label, color) = if partial.is_some() {
-                ("Partial ", GOLD)
-            } else if kept.is_some() {
+            let (label, color) = if kept.is_some() {
                 ("Keep ", GOLD)
             } else if summary.is_some() {
                 ("Delete ", INK)
@@ -1221,18 +1218,11 @@ impl Layout {
             };
             let detail = kept
                 .into_iter()
-                .flat_map(|k| k.detail.lines())
+                .flat_map(|k| k.lines())
                 .enumerate()
                 .filter(|&(i, line)| i != 0 || line != path)
                 .map(|(i, line)| (line, if i == 0 { "Keep " } else { "" }, GOLD));
-            let change = review
-                .changes
-                .get(&entry.id)
-                .map(|s| (s.as_str(), "", GOLD));
-            for (mut rest, mut prefix, color) in std::iter::once((path, label, color))
-                .chain(partial.map(|s| (s, "", INK)))
-                .chain(detail)
-                .chain(change)
+            for (mut rest, mut prefix, color) in std::iter::once((path, label, color)).chain(detail)
             {
                 while !rest.is_empty() {
                     let (line, more) = split_at_width(rest, space - prefix.len());
@@ -1383,7 +1373,6 @@ impl Layout {
         }
         if matches!(app.popup, Some(Popup::Preparing { .. })) {
             zones.reset();
-            c.title(area.x, y, area.w, "Checking…", SUB);
             let at = c.right(end, y, 10, "Esc Cancel", INK);
             zones.add(at, y, end - at, Hit::Key(KeyCode::Esc));
             return;
@@ -1397,7 +1386,7 @@ impl Layout {
                 c.put(area.x + i, y - 1, '━', LINE.mix(MINT, l));
             }
         }
-        if app.deleting {
+        if app.deleting && app.marks.is_empty() && app.anchor.is_none() {
             c.text(area.x, y, area.w, "Background cleanup", SUB);
             return;
         }
@@ -1445,7 +1434,7 @@ impl Layout {
                 start = end;
             }
         }
-        if !app.marks.is_empty() && self.timeline.is_none() {
+        if !app.marks.is_empty() && !app.deleting && self.timeline.is_none() {
             let at = end - 8;
             c.title(at, y, 8, "D Delete", RED);
             zones.key(at, y, 8, 'D');
@@ -1690,9 +1679,6 @@ impl Layout {
                 && app.here.query.older_than.is_some()
                 && app.selected().is_none_or(|e| e.id == app.view.current.id)
             {
-                continue;
-            }
-            if app.deleting && matches!(action, Backspace | Char('v' | 'c')) {
                 continue;
             }
             if action == Esc

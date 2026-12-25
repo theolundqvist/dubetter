@@ -53,8 +53,7 @@ pub struct Receipt {
 #[derive(serde::Deserialize)]
 pub struct Review {
     pub bytes: u64,
-    pub changes: BTreeMap<u32, String>,
-    pub kept: BTreeMap<u32, model::Kept>,
+    pub kept: BTreeMap<u32, String>,
     pub protected: usize,
     pub removing: u64,
 }

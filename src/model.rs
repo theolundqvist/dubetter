@@ -1,11 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize)]
-pub struct Kept {
-    pub partial: Option<String>,
-    pub detail: String,
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Entry {
     pub id: u32,
