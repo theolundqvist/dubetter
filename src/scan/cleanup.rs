@@ -1,18 +1,15 @@
 use super::os::{self, Directory, Mount};
-use crate::{
-    model::{Entry, Kept},
-    session::Session,
-};
+use crate::{model::Entry, session::Session};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const COUNTDOWN: Duration = Duration::from_secs(3);
 pub(crate) const VALIDITY: Duration = Duration::from_secs(600);
@@ -24,7 +21,7 @@ pub(crate) fn nonce() -> io::Result<String> {
 }
 
 pub(crate) struct Outcome {
-    pub retired: usize,
+    pub removed: Vec<Vec<u8>>,
     pub success: bool,
     pub message: String,
     pub detail: String,
@@ -33,10 +30,9 @@ pub(crate) struct Outcome {
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Review {
     pub bytes: u64,
-    pub changes: HashMap<u32, String>,
     pub removing: u64,
     pub protected: usize,
-    pub kept: std::collections::BTreeMap<u32, Kept>,
+    pub kept: std::collections::BTreeMap<u32, String>,
 }
 
 pub(crate) struct Plan {
@@ -46,31 +42,18 @@ pub(crate) struct Plan {
     pub review: Review,
     pub expires: Instant,
     pub deadline: Option<Instant>,
+    approved: (i64, i64),
 }
 
 struct Target {
     parent: u64,
-    entry: Entry,
-    tree: Member,
-}
-
-struct Member {
-    name: Box<CStr>,
-    stamp: Stamp,
-    children: Vec<Member>,
-    remove: bool,
-}
-
-#[derive(PartialEq, Eq)]
-struct Stamp {
     inode: u64,
-    size: u64,
-    time: (u64, i64),
-    kind: libc::mode_t,
+    entry: Entry,
+    name: CString,
 }
 
 fn changed() -> io::Error {
-    io::Error::other("Files changed during review. Stop any writers and press D to review again.")
+    io::Error::other("The selection changed during review. Press D to review again.")
 }
 
 fn protected(path: &Path) -> bool {
@@ -111,237 +94,146 @@ fn protected(path: &Path) -> bool {
         || std::env::current_dir().is_ok_and(|cwd| cwd.starts_with(path))
 }
 
-struct Walk {
+fn protection(s: &os::Inspection, mount: Mount) -> Option<String> {
+    if s.meta.mount != mount {
+        return Some("The selection crosses a mount point.".into());
+    }
+    if s.owner != unsafe { libc::geteuid() } {
+        return Some(format!(
+            "This item belongs to another user (UID {}).",
+            s.owner
+        ));
+    }
+    let kind = match s.stamp.kind {
+        libc::S_IFDIR | libc::S_IFREG | libc::S_IFLNK => return None,
+        libc::S_IFSOCK => "Unix socket",
+        libc::S_IFIFO => "named pipe",
+        libc::S_IFCHR => "character device",
+        libc::S_IFBLK => "block device",
+        _ => "special file",
+    };
+    Some(format!("This {kind} is protected."))
+}
+
+struct Walk<'a> {
+    root: &'a Path,
     mount: Mount,
-    directory: PathBuf,
-    removed: usize,
-    retired: usize,
+    approved: (i64, i64),
+    path: PathBuf,
+    entries: u64,
+    removed: Vec<Vec<u8>>,
+    kept: usize,
+    failed: usize,
+    detail: String,
+    /// Removing one hard link updates the change time of the others.
+    unlinked: HashSet<u64>,
 }
 
-impl Walk {
-    fn open(path: &Path, mount: Mount) -> io::Result<(Self, OwnedFd)> {
-        let directory = path.parent().ok_or_else(changed)?;
-        let fd = os::open_root(directory)?;
-        Ok((
-            Self {
-                mount,
-                directory: directory.to_owned(),
-                removed: 0,
-                retired: 0,
-            },
-            fd,
-        ))
-    }
-
-    fn protection(&self, s: &os::Inspection) -> Option<String> {
-        let reason = if s.meta.mount != self.mount {
-            "The selection crosses a mount point.".to_owned()
-        } else if s.owner != unsafe { libc::geteuid() } {
-            format!("This item belongs to another user (UID {}).", s.owner)
-        } else {
-            let kind = match s.stamp.kind {
-                libc::S_IFDIR | libc::S_IFREG | libc::S_IFLNK => return None,
-                libc::S_IFSOCK => "Unix socket",
-                libc::S_IFIFO => "named pipe",
-                libc::S_IFCHR => "character device",
-                libc::S_IFBLK => "block device",
-                _ => "special file",
-            };
-            format!("This {kind} is protected.")
-        };
-        Some(reason)
-    }
-
-    fn check(&self, fd: &OwnedFd, name: &CStr) -> io::Result<Stamp> {
-        let item = os::inspect::<false>(fd.as_raw_fd(), name)?;
-        if let Some(reason) = self.protection(&item) {
-            let path = self.directory.join(OsStr::from_bytes(name.to_bytes()));
-            return Err(io::Error::other(format!(
-                "{reason}\n{}",
-                super::display(path.as_os_str().as_bytes())
-            )));
-        }
-        Ok(stamp(&item))
-    }
-}
-
-fn stamp(s: &os::Inspection) -> Stamp {
-    Stamp {
-        inode: s.meta.inode,
-        size: s.size,
-        time: (s.meta.modified, s.nanos),
-        kind: s.stamp.kind,
-    }
-}
-
-#[derive(Default)]
-struct Totals {
-    bytes: u64,
-    files: u64,
-    dirs: u64,
-    modified: u64,
-    protected: usize,
-    first: String,
-}
-
-impl Totals {
-    fn keep(&mut self, path: &Path, reason: &str) {
-        self.protected += 1;
-        if self.protected == 1 {
-            self.first = format!("{}\n{reason}", super::display(path.as_os_str().as_bytes()));
+impl Walk<'_> {
+    fn keep(&mut self, reason: &str) {
+        self.kept += 1;
+        if self.kept <= 5 {
+            let path = super::display(self.path.as_os_str().as_bytes());
+            self.detail.push_str(&format!("{path}\n{reason}\n"));
         }
     }
-}
 
-impl Review {
-    fn include(&mut self, entry: &Entry, totals: Totals) {
-        self.bytes = self.bytes.saturating_add(totals.bytes);
-        let count = totals.files + totals.dirs;
-        self.removing += count;
-        if totals.protected > 0 {
-            self.protected += totals.protected;
-            let partial = (count > 0).then(|| {
-                let noun = if count == 1 { "entry" } else { "entries" };
-                format!(
-                    "Delete {count} {noun} inside · {}",
-                    crate::tui::bytes(totals.bytes)
-                )
-            });
-            let mut detail = totals.first;
-            if totals.protected > 1 {
-                detail.push_str(&format!("\n+ {} more protected", totals.protected - 1));
-            }
-            self.kept.insert(entry.id, Kept { partial, detail });
-            return;
-        }
-        let files = totals.files - u64::from(!entry.dir);
-        let dirs = totals.dirs - u64::from(entry.dir);
-        let mut changes = Vec::new();
-        for (old, now, noun) in [(entry.files, files, "file"), (entry.dirs, dirs, "folder")] {
-            if old != now {
-                let plural = if now == 1 { "" } else { "s" };
-                changes.push(format!("{old} → {now} {noun}{plural}"));
-            }
-        }
-        if totals.bytes != entry.bytes {
-            changes.push(format!("{} allocated", crate::tui::bytes(totals.bytes)));
-        }
-        let note = if !changes.is_empty() {
-            format!("Updated since scan · {}", changes.join(" · "))
-        } else if totals.modified != entry.modified {
-            "Edited since scan".to_owned()
-        } else {
-            return;
-        };
-        self.changes.insert(entry.id, note);
+    fn fail(&mut self, reason: &str) {
+        self.failed += 1;
+        self.keep(reason);
     }
-}
 
-impl Member {
-    fn snapshot(
+    fn retire(&mut self, path: &Path) {
+        let relative = path.strip_prefix(self.root).unwrap();
+        self.removed.push(relative.as_os_str().as_bytes().to_vec());
+    }
+
+    /// Returns whether the item is gone. A failure never stops its siblings.
+    fn remove(
+        &mut self,
         parent: &OwnedFd,
         name: &CStr,
-        walk: &mut Walk,
-        totals: &mut Totals,
-        links: &mut HashSet<u64>,
+        inode: Option<u64>,
+        touched: bool,
         depth: usize,
-    ) -> io::Result<Option<Self>> {
-        if depth > 256 {
-            return Err(io::Error::other("Folder too deep to remove safely"));
-        }
-        let item = os::inspect::<false>(parent.as_raw_fd(), name)?;
-        if let Some(reason) = walk.protection(&item) {
-            totals.keep(
-                &walk.directory.join(OsStr::from_bytes(name.to_bytes())),
-                &reason,
-            );
-            return Ok(None);
-        }
-        let stamp = stamp(&item);
-        let mut children = Vec::new();
-        let before = totals.protected;
-        if item.meta.dir {
-            let fd = os::child(parent, name, walk.mount, stamp.inode)?;
-            let mut reader = Directory::from_fd(fd.try_clone()?)?;
-            walk.directory.push(OsStr::from_bytes(name.to_bytes()));
-            while let Some(child) = reader.next()? {
-                if child != c"."
-                    && child != c".."
-                    && let Some(member) =
-                        Self::snapshot(&fd, child, walk, totals, links, depth + 1)?
-                {
-                    children.push(member);
+    ) -> bool {
+        self.path.push(OsStr::from_bytes(name.to_bytes()));
+        let gone = self
+            .try_remove(parent, name, inode, touched, depth)
+            .unwrap_or_else(|error| {
+                let gone = error.raw_os_error() == Some(libc::ENOENT);
+                if !gone {
+                    self.fail(&reason(&error));
                 }
-            }
-            walk.directory.pop();
-        }
-        let remove = before == totals.protected;
-        if remove {
-            if item.meta.dir || !item.meta.linked || links.insert(stamp.inode) {
-                totals.bytes = totals.bytes.saturating_add(item.meta.bytes);
-            }
-            totals.modified = totals.modified.max(stamp.time.0);
-            totals.dirs += u64::from(item.meta.dir);
-            totals.files += u64::from(!item.meta.dir);
-        } else if children.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            stamp,
-            children,
-            name: name.into(),
-            remove,
-        }))
+                gone
+            });
+        self.path.pop();
+        gone
     }
 
-    fn project(&self, path: &mut PathBuf, paths: &mut Vec<Vec<u8>>) {
-        if self.remove {
-            paths.push(path.as_os_str().as_bytes().to_vec());
-        } else {
-            for child in &self.children {
-                path.push(OsStr::from_bytes(child.name.to_bytes()));
-                child.project(path, paths);
-                path.pop();
-            }
-        }
-    }
-
-    fn visit(
-        &self,
+    fn try_remove(
+        &mut self,
         parent: &OwnedFd,
-        walk: &mut Walk,
-        remove: bool,
-        projected: bool,
-    ) -> io::Result<()> {
-        if walk.check(parent, &self.name)? != self.stamp {
+        name: &CStr,
+        inode: Option<u64>,
+        touched: bool,
+        depth: usize,
+    ) -> io::Result<bool> {
+        let item = os::inspect::<true>(parent.as_raw_fd(), name)?;
+        if inode.is_some_and(|inode| inode != item.meta.inode) {
             return Err(changed());
         }
-        let dir = self.stamp.kind == libc::S_IFDIR;
-        if dir {
-            let fd = os::child(parent, &self.name, walk.mount, self.stamp.inode)?;
-            walk.directory.push(OsStr::from_bytes(self.name.to_bytes()));
-            for child in &self.children {
-                child.visit(&fd, walk, remove, !self.remove)?;
-            }
-            walk.directory.pop();
-            if remove && self.remove && walk.check(parent, &self.name)?.inode != self.stamp.inode {
-                return Err(changed());
-            }
+        if let Some(reason) = protection(&item, self.mount) {
+            self.keep(&reason);
+            return Ok(false);
         }
-        if remove && self.remove {
-            let flags = if dir { libc::AT_REMOVEDIR } else { 0 };
-            if unsafe { libc::unlinkat(parent.as_raw_fd(), self.name.as_ptr(), flags) } != 0 {
-                let error = io::Error::last_os_error();
-                if projected && error.kind() == io::ErrorKind::DirectoryNotEmpty {
-                    walk.retired += 1;
+        // A moved file keeps its creation time, but moving it updates its change time and the folder.
+        let late = item.stamp.created > self.approved || (touched && item.changed > self.approved);
+        if late && !self.unlinked.contains(&item.meta.inode) {
+            self.fail("Added after you confirmed.");
+            return Ok(false);
+        }
+        let mut names = Vec::new();
+        if item.meta.dir {
+            if depth > 256 {
+                return Err(io::Error::other("Folder too deep to remove safely"));
+            }
+            let fd = os::child(parent, name, self.mount, item.meta.inode)?;
+            os::make_writable(&fd)?;
+            // Finish reading first: unlinking during readdir can skip entries.
+            let mut reader = Directory::from_fd(fd.try_clone()?)?;
+            while let Some(child) = reader.next()? {
+                if child != c"." && child != c".." {
+                    names.push(child.to_owned());
                 }
-                walk.directory.push(OsStr::from_bytes(self.name.to_bytes()));
-                return Err(error);
             }
-            walk.removed += 1;
-            walk.retired += usize::from(projected);
+            drop(reader);
+            let touched = os::inspect::<false>(fd.as_raw_fd(), c"")?.modified > self.approved;
+            let count = names.len();
+            names.retain(|child| self.remove(&fd, child, None, touched, depth + 1));
+            if names.len() < count {
+                self.retire_children(&names);
+                return Ok(false);
+            }
         }
-        Ok(())
+        let flags = if item.meta.dir { libc::AT_REMOVEDIR } else { 0 };
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) } != 0 {
+            let error = io::Error::last_os_error();
+            self.retire_children(&names);
+            return Err(error);
+        }
+        if item.meta.linked && !item.meta.dir {
+            self.unlinked.insert(item.meta.inode);
+        }
+        self.entries += 1;
+        Ok(true)
+    }
+
+    fn retire_children(&mut self, names: &[CString]) {
+        for name in names {
+            let path = self.path.join(OsStr::from_bytes(name.to_bytes()));
+            self.retire(&path);
+        }
     }
 }
 
@@ -352,47 +244,58 @@ impl Target {
         root: &Path,
         mount: Mount,
         review: &mut Review,
-        links: &mut HashSet<u64>,
     ) -> io::Result<Option<Self>> {
         let path = Path::new(&entry.path);
         if entry.id == 0 || !path.starts_with(root) {
             return Err(changed());
         }
-        let mut totals = Totals::default();
-        if protected(path) {
-            totals.keep(path, "This location is protected.");
-        } else if entry.errors != 0 || indexed.errors != 0 {
-            totals.keep(
-                path,
-                "Unreadable contents. Refresh the scan before reviewing again.",
-            );
-        }
-        if totals.protected != 0 {
-            review.include(indexed, totals);
+        let parent = os::open_root(path.parent().ok_or_else(changed)?)?;
+        let name = CString::new(path.file_name().ok_or_else(changed)?.as_bytes())?;
+        let item = os::inspect::<false>(parent.as_raw_fd(), &name)?;
+        let reason = if protected(path) {
+            Some("This location is protected.".into())
+        } else {
+            protection(&item, mount)
+        };
+        if let Some(reason) = reason {
+            let path = super::display(path.as_os_str().as_bytes());
+            review.protected += 1;
+            review.kept.insert(indexed.id, format!("{path}\n{reason}"));
             return Ok(None);
         }
-        let (mut walk, parent) = Walk::open(path, mount)?;
-        let name = CString::new(path.file_name().ok_or_else(changed)?.as_bytes())?;
-        let tree = Member::snapshot(&parent, &name, &mut walk, &mut totals, links, 0)?;
-        review.include(indexed, totals);
-        let Some(tree) = tree else { return Ok(None) };
-        if (tree.stamp.kind == libc::S_IFDIR) != entry.dir {
-            return Err(changed());
-        }
+        review.bytes = review.bytes.saturating_add(indexed.bytes);
+        review.removing += 1 + indexed.files + indexed.dirs;
         Ok(Some(Self {
             parent: os::metadata(&parent)?.inode,
+            inode: item.meta.inode,
             entry,
-            tree,
+            name,
         }))
     }
 
-    fn open(&self, mount: Mount) -> io::Result<(Walk, OwnedFd)> {
-        let (walk, parent) = Walk::open(Path::new(&self.entry.path), mount)?;
-        let meta = os::metadata(&parent)?;
-        if meta.inode != self.parent || meta.mount != mount {
-            return Err(changed());
+    fn remove(&self, walk: &mut Walk) -> bool {
+        let path = Path::new(&self.entry.path);
+        let directory = path.parent().unwrap();
+        walk.path = directory.to_owned();
+        let parent = os::open_root(directory).and_then(|fd| {
+            let meta = os::metadata(&fd)?;
+            if meta.inode != self.parent || meta.mount != walk.mount {
+                return Err(changed());
+            }
+            Ok(fd)
+        });
+        let gone = match parent {
+            Ok(parent) => walk.remove(&parent, &self.name, Some(self.inode), false, 0),
+            Err(error) => {
+                walk.path = path.to_owned();
+                walk.fail(&reason(&error));
+                false
+            }
+        };
+        if gone {
+            walk.retire(path);
         }
-        Ok((walk, parent))
+        gone
     }
 }
 
@@ -414,27 +317,20 @@ pub(crate) fn reason(error: &io::Error) -> String {
 }
 
 impl Plan {
+    /// Reads only the selected items themselves; their contents are checked as they are removed.
     pub(crate) fn prepare(root: &Path, entries: Vec<(Entry, &Entry)>) -> io::Result<Self> {
         let mount = os::metadata(&os::open_root(root)?)?.mount;
         let mut review = Review::default();
-        let mut links = HashSet::new();
         let mut ids = Vec::with_capacity(entries.len());
         let mut targets = Vec::with_capacity(entries.len());
         for (entry, indexed) in entries {
             ids.push(entry.id);
-            if let Some(target) =
-                Target::prepare(entry, indexed, root, mount, &mut review, &mut links)?
-            {
+            if let Some(target) = Target::prepare(entry, indexed, root, mount, &mut review)? {
                 targets.push(target);
             }
         }
         if targets.is_empty() {
-            let reasons = review
-                .kept
-                .values()
-                .map(|kept| kept.detail.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
+            let reasons = review.kept.into_values().collect::<Vec<_>>().join("\n\n");
             return Err(io::Error::other(format!(
                 "Nothing can be deleted.\n{reasons}"
             )));
@@ -446,149 +342,98 @@ impl Plan {
             review,
             expires: Instant::now() + VALIDITY,
             deadline: None,
+            approved: (0, 0),
         })
     }
 
     pub(crate) fn projection(&self, root: &Path) -> Vec<Vec<u8>> {
-        let mut paths = Vec::with_capacity(self.targets.len());
-        for target in &self.targets {
-            let mut path = Path::new(&target.entry.path)
-                .strip_prefix(root)
-                .unwrap()
-                .to_owned();
-            target.tree.project(&mut path, &mut paths);
-        }
-        paths
+        self.targets
+            .iter()
+            .map(|target| {
+                let path = Path::new(&target.entry.path).strip_prefix(root).unwrap();
+                path.as_os_str().as_bytes().to_vec()
+            })
+            .collect()
     }
 
     pub(crate) fn confirm(&mut self, now: Instant) {
         self.deadline = Some(now + COUNTDOWN);
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        self.approved = (time.as_secs() as i64, i64::from(time.subsec_nanos()));
     }
 
-    pub(crate) fn execute(self, scan: &mut Session) -> io::Result<Outcome> {
+    pub(crate) fn begin(&self, scan: &mut Session) -> io::Result<()> {
         let now = Instant::now();
         if self.deadline.is_none_or(|deadline| now < deadline) || now >= self.expires {
             return Err(io::Error::other("Review expired or countdown incomplete"));
         }
-        let entries = scan.check_saved(&self.ids)?;
-        if entries.len() != self.ids.len()
-            || !self.targets.iter().all(|t| {
-                entries
-                    .iter()
-                    .any(|e| e.id == t.entry.id && e.path == t.entry.path)
-            })
-        {
-            return Err(changed());
-        }
+        scan.begin_cleanup(&self.ids, &self.projection(scan.root()))
+    }
+
+    pub(crate) fn execute(self, scan: &mut Session) -> Outcome {
+        let before = scan.space().ok();
+        let directory = scan.root().to_owned();
+        let mut walk = Walk {
+            root: &directory,
+            mount: self.mount,
+            approved: self.approved,
+            path: PathBuf::new(),
+            entries: 0,
+            removed: Vec::new(),
+            kept: 0,
+            failed: 0,
+            detail: String::new(),
+            unlinked: HashSet::new(),
+        };
+        let mut deleted = 0;
         for target in &self.targets {
-            let (mut walk, parent) = target.open(self.mount)?;
-            target.tree.visit(&parent, &mut walk, false, false)?;
+            deleted += usize::from(target.remove(&mut walk));
         }
-        let root = os::open_root(scan.root())?;
-        let before = os::space(&root)?.1;
-        let mut removed = 0;
-        let mut retired = 0;
-        let mut deleted = HashSet::with_capacity(self.targets.len());
-        let mut detail = String::new();
-        let mut message = String::new();
-        for target in &self.targets {
-            let mut inside = 0;
-            let mut path = None;
-            let result = target.open(self.mount).and_then(|(mut walk, parent)| {
-                let result = target.tree.visit(&parent, &mut walk, true, true);
-                retired += walk.retired;
-                inside = walk.removed;
-                if result.is_err() && walk.directory.starts_with(&target.entry.path) {
-                    path = Some(super::display(walk.directory.as_os_str().as_bytes()));
-                }
-                result
-            });
-            if let Err(error) = result {
-                let location = path.as_deref().unwrap_or(&target.entry.path);
-                let name = Path::new(location)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                message = if error.kind() == io::ErrorKind::DirectoryNotEmpty {
-                    format!("New items kept in {name}")
-                } else if inside != 0 {
-                    format!("Partial cleanup · check {name}")
-                } else if removed > 0 {
-                    format!(
-                        "Deleted {} of {} · check {name}",
-                        deleted.len(),
-                        self.ids.len()
-                    )
-                } else {
-                    format!("Couldn’t remove {name}")
-                };
-                detail = format!("{location}\n{}", reason(&error));
-                if inside > 0 {
-                    let noun = if inside == 1 { "entry" } else { "entries" };
-                    detail.push_str(&format!(
-                        "\nRemoved {inside} reviewed {noun} inside {}.",
-                        target.entry.name
-                    ));
-                }
-                if self.ids.len() > 1 {
-                    detail.push_str(&format!(
-                        "\n{} of {} selections removed. Cleanup stopped here.",
-                        deleted.len(),
-                        self.ids.len()
-                    ));
-                }
-                break;
-            }
-            if target.tree.remove {
-                deleted.insert(target.entry.id);
-            }
-            removed += 1;
-        }
-        let mut success = removed == self.targets.len();
-        if success {
-            message = if self.review.protected == 0 {
-                format!("Deleted {removed} of {}", self.targets.len())
+        let kept = walk.kept + self.review.protected;
+        let mut success = walk.failed == 0 && walk.entries > 0;
+        let mut message = if walk.entries == 0 {
+            "Nothing deleted".to_owned()
+        } else if kept == 0 {
+            format!("Deleted {} of {}", deleted, self.targets.len())
+        } else {
+            let noun = if walk.entries == 1 {
+                "entry"
             } else {
-                let count = self.review.removing;
-                let noun = if count == 1 { "entry" } else { "entries" };
-                format!(
-                    "Deleted {count} {noun} · kept {} protected",
-                    self.review.protected
-                )
+                "entries"
             };
-            if let Ok((_, after)) = os::space(&root) {
-                let sign = if after >= before { '+' } else { '-' };
-                message.push_str(&format!(
-                    " · Free space {sign}{}",
-                    crate::tui::bytes(after.abs_diff(before))
-                ));
-            }
+            format!("Deleted {} {noun}", walk.entries)
+        };
+        if kept > 0 {
+            message.push_str(&format!(" · kept {kept}"));
         }
-        if self.review.protected > 0 {
-            if !detail.is_empty() {
-                detail.push('\n');
-            }
-            detail.push_str("Kept protected items and their containing folders.");
-            for kept in self.review.kept.values() {
-                detail.push('\n');
-                detail.push_str(&kept.detail);
-            }
+        if walk.entries > 0
+            && let Some((_, before)) = before
+            && let Ok((_, after)) = scan.space()
+        {
+            let sign = if after >= before { '+' } else { '-' };
+            message.push_str(&format!(
+                " · Free space {sign}{}",
+                crate::tui::bytes(after.abs_diff(before))
+            ));
         }
-        let remaining = self
-            .ids
-            .into_iter()
-            .filter(|id| !deleted.contains(id))
-            .collect();
-        if let Err(e) = scan.save_remaining(remaining) {
+        let mut detail = walk.detail;
+        if walk.kept > 5 {
+            detail.push_str(&format!("+ {} more kept\n", walk.kept - 5));
+        }
+        for reason in self.review.kept.values() {
+            detail.push_str(reason);
+            detail.push('\n');
+        }
+        if let Err(e) = scan.finish_cleanup(&walk.removed) {
             success = false;
             message.push_str(" · List not saved");
-            detail.push_str(&format!("\nCould not save the remaining selection: {e}"));
+            detail.push_str(&format!("Could not save the remaining selection: {e}"));
         }
-        Ok(Outcome {
-            retired,
+        Outcome {
+            removed: walk.removed,
             success,
             message,
-            detail,
-        })
+            detail: detail.trim_end().to_owned(),
+        }
     }
 }

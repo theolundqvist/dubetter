@@ -501,7 +501,7 @@ fn handle(
             }
             return json(request, &serde_json::json!({}));
         }
-        if matches!(scan.cleanup_status()?, Status::Running) {
+        if path != "/api/saved" && matches!(scan.cleanup_status()?, Status::Running) {
             return fail(request, 423, "Cleanup already in progress");
         }
         if path == "/api/refresh" {

@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, UNIX_EPOCH};
@@ -163,7 +163,7 @@ fn saved_paths_survive_reindex_but_not_replacement_and_clear_does_not_delete() {
 }
 
 #[test]
-fn review_with_only_protected_contents_names_the_descendant_without_offering_deletion() {
+fn protected_contents_are_named_and_stay_in_the_collector() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().join("work");
     let archive = root.join("archive");
@@ -174,16 +174,20 @@ fn review_with_only_protected_contents_names_the_descendant_without_offering_del
     fs::rename(socket, nested.join("control\nsocket")).unwrap();
     let browser = Browser::open(&root);
     let id = browser.save("archive");
-    let error = browser.request("POST", &format!("prepare?ids={id}"), 422);
-    let error = error.as_str().unwrap();
-    assert!(error.contains("Unix socket"), "{error}");
+    let delete = browser.confirm_path(&browser.prepare(id));
+    thread::sleep(Duration::from_secs(3));
+    browser.request("POST", &delete, 202);
+    let receipt = browser.receipt();
+    let detail = receipt["detail"].as_str().unwrap();
+    assert!(detail.contains("Unix socket"), "{detail}");
     assert!(
-        error.contains(r"/archive/services/state/control\nsocket"),
-        "{error}"
+        detail.contains(r"/archive/services/state/control\nsocket"),
+        "{detail}"
     );
-    assert_eq!(browser.request("GET", "saved", 200)[0]["name"], "archive");
+    assert_eq!(receipt["success"], false);
     assert!(nested.join("control\nsocket").exists());
-    assert_eq!(browser.request("GET", "cleanup", 200)["state"], "idle");
+    let reopened = Browser::open(&root);
+    assert_eq!(reopened.request("GET", "saved", 200)[0]["name"], "archive");
 }
 
 #[test]
@@ -223,35 +227,30 @@ fn a_mixed_batch_removes_only_eligible_branches_and_keeps_protected_selections()
     browser.request("POST", &format!("saved?ids={ids}"), 200);
     let plan = browser.request("POST", &format!("prepare?ids={ids}"), 200);
     let review = &plan["review"];
-    let bytes = |path: &Path| fs::metadata(path).unwrap().blocks() * 512;
-    assert_eq!(review["protected"], 3);
-    assert_eq!(review["removing"], 515);
-    assert_eq!(
-        review["bytes"],
-        bytes(&root.join("first"))
-            + bytes(&nested.join("discard"))
-            + bytes(&photos)
-            + bytes(&photos.join("large"))
-    );
+    let bytes: u64 = ["first", "archive", "last"]
+        .map(|name| {
+            let items = initial["items"].as_array().unwrap();
+            let row = items.iter().find(|row| row["name"] == name).unwrap();
+            row["bytes"].as_u64().unwrap()
+        })
+        .iter()
+        .sum();
+    assert_eq!(review["protected"], 1);
+    assert_eq!(review["removing"], 519);
+    assert_eq!(review["bytes"], bytes);
     assert!(
-        review["kept"][id("active")]["detail"]
+        review["kept"][id("active")]
             .as_str()
             .unwrap()
             .contains("Unix socket")
-    );
-    assert!(
-        review["kept"][id("archive")]["partial"]
-            .as_str()
-            .unwrap()
-            .contains("513 entries")
     );
     assert_eq!(browser.completed_view()["total"], 5);
     assert!(photos.exists() && root.join("first").exists());
     let delete = browser.confirm_path(plan["ticket"].as_str().unwrap());
     thread::sleep(Duration::from_secs(3));
+    browser.request("POST", &delete, 202);
     let state_dir = fs::File::open(tmp.path().join("state/diskbloom")).unwrap();
     state_dir.lock().unwrap();
-    browser.request("POST", &delete, 202);
     let during = browser.request("GET", "view?sort=name", 200);
     assert_eq!(
         during["items"]
@@ -260,24 +259,19 @@ fn a_mixed_batch_removes_only_eligible_branches_and_keeps_protected_selections()
             .iter()
             .map(|e| e["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["active", "archive", "outside"]
+        ["active", "outside"]
     );
-    assert_eq!(during["current"]["files"], 4);
-    assert_eq!(during["current"]["dirs"], 2);
+    assert_eq!(during["current"]["files"], 2);
+    assert_eq!(during["current"]["dirs"], 0);
     assert_eq!(browser.request("GET", "view?search=extra", 200)["total"], 0);
     assert_eq!(
         browser.request("GET", "view?search=control", 200)["total"],
-        1
+        0
     );
     drop(state_dir);
     let receipt = browser.receipt();
     assert_eq!(receipt["success"], true, "{receipt}");
-    assert!(
-        receipt["message"]
-            .as_str()
-            .unwrap()
-            .contains("kept 3 protected")
-    );
+    assert!(receipt["message"].as_str().unwrap().contains("kept 3"));
     assert!(receipt["detail"].as_str().unwrap().contains("Unix socket"));
     assert!(!root.join("first").exists() && !root.join("last").exists());
     assert!(!photos.exists() && !nested.join("discard").exists());
@@ -297,60 +291,125 @@ fn a_mixed_batch_removes_only_eligible_branches_and_keeps_protected_selections()
 }
 
 #[test]
-fn changed_eligible_contents_in_a_partial_folder_still_stop_the_entire_batch() {
+fn one_stubborn_item_never_stops_the_rest() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().join("work");
-    let partial = root.join("mixed");
-    fs::create_dir_all(&partial).unwrap();
-    let _socket = std::os::unix::net::UnixListener::bind(partial.join("service")).unwrap();
-    fs::write(root.join("first"), "must survive").unwrap();
-    fs::write(partial.join("next"), "approved").unwrap();
+    let mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for dir in ["a", "b/locked", "b/readonly", "c", "d"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("file"), "approved").unwrap();
+    }
+    fs::hard_link(root.join("d/file"), root.join("d/linked")).unwrap();
+    fs::write(tmp.path().join("tax.pdf"), "moved in later").unwrap();
+    fs::create_dir(tmp.path().join("folder")).unwrap();
+    fs::write(tmp.path().join("folder/inside"), "moved in later").unwrap();
+    mode(&root.join("b/locked"), 0o000);
+    mode(&root.join("b/readonly"), 0o555);
     let browser = Browser::open(&root);
     let view = browser.completed_view();
     let ids = view["items"]
         .as_array()
         .unwrap()
         .iter()
-        .rev()
         .map(|r| r["id"].to_string())
         .collect::<Vec<_>>()
         .join(",");
     browser.request("POST", &format!("saved?ids={ids}"), 200);
     let plan = browser.request("POST", &format!("prepare?ids={ids}"), 200);
     let delete = browser.confirm_path(plan["ticket"].as_str().unwrap());
-    fs::write(partial.join("next"), "changed after approval").unwrap();
+    fs::write(root.join("a/file"), "changed after approval").unwrap();
+    fs::write(root.join("c/new"), "created after approval").unwrap();
+    fs::rename(tmp.path().join("tax.pdf"), root.join("d/tax.pdf")).unwrap();
+    fs::rename(tmp.path().join("folder"), root.join("d/folder")).unwrap();
     thread::sleep(Duration::from_secs(3));
     browser.request("POST", &delete, 202);
     let receipt = browser.receipt();
+    mode(&root.join("b/locked"), 0o700);
     assert_eq!(receipt["success"], false);
-    assert!(
-        receipt["detail"]
-            .as_str()
-            .unwrap()
-            .contains("changed during review")
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("first")).unwrap(),
-        "must survive"
-    );
-    assert_eq!(
-        fs::read_to_string(partial.join("next")).unwrap(),
-        "changed after approval"
-    );
-    assert!(partial.join("service").exists());
-    assert_eq!(browser.request("GET", "view", 200)["total"], 2);
-    assert_eq!(
-        browser
-            .request("GET", "saved", 200)
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
+    let detail = receipt["detail"].as_str().unwrap();
+    assert!(detail.contains("b/locked\nPermission denied"), "{detail}");
+    assert!(detail.contains("c/new\nAdded after"), "{detail}");
+    assert!(!root.join("a").exists() && !root.join("b/readonly").exists());
+    assert!(!root.join("c/file").exists() && root.join("c/new").exists());
+    assert!(root.join("b/locked/file").exists());
+    assert!(root.join("d/tax.pdf").exists() && root.join("d/folder/inside").exists());
+    assert!(!root.join("d/file").exists() && !root.join("d/linked").exists());
+    let saved = Browser::open(&root).request("GET", "saved", 200);
+    assert_eq!(saved.as_array().unwrap().len(), 3);
 }
 
 #[test]
-fn review_uses_live_contents_even_when_a_nested_edit_is_newer_than_the_map() {
+fn an_interrupted_cleanup_returns_to_the_collector_and_can_be_retried() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("work");
+    fs::create_dir_all(root.join("archive")).unwrap();
+    for n in 0..5000 {
+        fs::write(root.join(format!("archive/{n}")), []).unwrap();
+    }
+    let browser = Browser::open(&root);
+    let id = browser.save("archive");
+    let delete = browser.confirm_path(&browser.prepare(id));
+    thread::sleep(Duration::from_secs(3));
+    browser.request("POST", &delete, 202);
+    let worker = format!("cleanup-worker .*{}", root.display());
+    let killed = Command::new("pkill").args(["-9", "-f", &worker]).status();
+    assert!(killed.unwrap().success());
+    assert!(
+        browser.receipt()["message"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted")
+    );
+    assert!(root.join("archive").exists());
+    drop(browser);
+    let browser = Browser::open(&root);
+    let saved = browser.request("GET", "saved", 200);
+    let id = saved[0]["id"].as_u64().unwrap();
+    let delete = browser.confirm_path(&browser.prepare(id));
+    thread::sleep(Duration::from_secs(3));
+    browser.request("POST", &delete, 202);
+    assert_eq!(browser.receipt()["success"], true);
+    assert!(!root.join("archive").exists());
+}
+
+#[test]
+fn collecting_during_cleanup_survives_its_end() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("work");
+    for dir in ["archive", "later"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for n in 0..5000 {
+        fs::write(root.join(format!("archive/{n}")), []).unwrap();
+    }
+    let _socket = std::os::unix::net::UnixListener::bind(root.join("archive/socket")).unwrap();
+    let browser = Browser::open(&root);
+    let later = browser.save("later");
+    let archive = browser.save("archive");
+    let delete = browser.confirm_path(&browser.prepare(archive));
+    thread::sleep(Duration::from_secs(3));
+    browser.request("POST", &delete, 202);
+    assert_eq!(browser.request("GET", "saved", 200), serde_json::json!([]));
+    let saved = browser.request("POST", &format!("saved?ids={later}"), 200);
+    assert_eq!(saved[0]["name"], "later");
+    assert_eq!(browser.request("GET", "cleanup", 200)["state"], "running");
+    browser.receipt();
+    let reopened = Browser::open(&root);
+    let saved = reopened.request("GET", "saved", 200);
+    let names: Vec<_> = saved
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["name"])
+        .collect();
+    assert_eq!(names, ["later", "archive"]);
+    assert!(root.join("later").exists());
+}
+
+#[test]
+fn cleanup_removes_live_contents_even_when_a_nested_edit_is_newer_than_the_map() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().join("work");
     let folder = root.join("archive");
@@ -370,10 +429,6 @@ fn review_uses_live_contents_even_when_a_nested_edit_is_newer_than_the_map() {
     let latest = Browser::open(&root);
     assert_eq!(latest.completed_view()["current"]["modified"], before + 60);
     let plan = browser.request("POST", &format!("prepare?ids={id}"), 200);
-    assert_eq!(
-        plan["review"]["changes"][id.to_string()],
-        "Edited since scan"
-    );
     assert_eq!(browser.completed_view()["current"]["modified"], before);
     let delete = browser.confirm_path(plan["ticket"].as_str().unwrap());
     thread::sleep(Duration::from_secs(3));
@@ -387,45 +442,7 @@ fn review_uses_live_contents_even_when_a_nested_edit_is_newer_than_the_map() {
 }
 
 #[test]
-fn review_recounts_new_files_and_counts_shared_allocation_once() {
-    let tmp = tempdir().unwrap();
-    let root = tmp.path().join("work");
-    let folder = root.join("archive");
-    fs::create_dir_all(&folder).unwrap();
-    let file = root.join("existing");
-    fs::write(&file, [1; 8192]).unwrap();
-    let browser = Browser::open(&root);
-    let view = browser.completed_view();
-    let ids = view["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["id"].to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    browser.request("POST", &format!("saved?ids={ids}"), 200);
-    let added = folder.join("added");
-    fs::write(&added, [2; 16384]).unwrap();
-    fs::hard_link(&file, folder.join("also existing")).unwrap();
-    let plan = browser.request("POST", &format!("prepare?ids={ids}"), 200);
-    let allocated: u64 = [&file, &folder, &added]
-        .iter()
-        .map(|p| fs::metadata(p).unwrap().blocks() * 512)
-        .sum();
-    assert_eq!(plan["review"]["bytes"], allocated);
-    let archive = view["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["name"] == "archive")
-        .unwrap();
-    let change = &plan["review"]["changes"][archive["id"].to_string()];
-    assert!(change.as_str().unwrap().contains("0 → 2 files"));
-    assert!(added.exists());
-}
-
-#[test]
-fn irreversible_cleanup_rechecks_the_whole_selection_and_never_follows_a_link() {
+fn cleanup_keeps_files_created_after_approval_and_never_follows_a_link() {
     let tmp = tempdir().unwrap();
     let outside = tmp.path().join("keep");
     fs::write(&outside, "untouched").unwrap();
@@ -462,10 +479,13 @@ fn irreversible_cleanup_rechecks_the_whole_selection_and_never_follows_a_link() 
         rejected["detail"]
             .as_str()
             .unwrap()
-            .contains("changed during review")
+            .contains("Added after you confirmed")
     );
-    assert!(folder.join("nested/data").exists() && folder.join("nested/new").exists());
-    assert_eq!(modified.request("GET", "saved", 200)[0]["name"], "archive");
+    assert!(!folder.join("nested/data").exists() && folder.join("nested/new").exists());
+    assert_eq!(
+        Browser::open(folder.parent().unwrap()).request("GET", "saved", 200)[0]["name"],
+        "archive"
+    );
     browser.request("POST", &delete, 202);
     let result = browser.receipt();
     assert_eq!(result["success"], true);
@@ -490,6 +510,9 @@ fn cleanup_outlives_the_server_and_browsing_stays_available_until_the_receipt() 
     let root = tmp.path().join("work");
     fs::create_dir_all(root.join("projects")).unwrap();
     fs::create_dir_all(root.join("archive/nested")).unwrap();
+    for n in 0..5000 {
+        fs::write(root.join(format!("archive/nested/{n}")), []).unwrap();
+    }
     fs::write(root.join("archive/nested/old"), [5; 8192]).unwrap();
     fs::write(root.join("projects/keep"), "still here").unwrap();
     let browser = Browser::open(&root);
@@ -509,9 +532,9 @@ fn cleanup_outlives_the_server_and_browsing_stays_available_until_the_receipt() 
     let nested = browser.request("GET", &format!("view?id={id}"), 200)["items"][0]["id"].clone();
     let delete = browser.confirm_path(&browser.prepare(id));
     thread::sleep(Duration::from_secs(3));
+    assert_eq!(browser.request("POST", &delete, 202)["state"], "running");
     let state_dir = fs::File::open(tmp.path().join("state/diskbloom")).unwrap();
     state_dir.lock().unwrap();
-    assert_eq!(browser.request("POST", &delete, 202)["state"], "running");
     assert_eq!(browser.request("GET", "cleanup", 200)["state"], "running");
     let during = browser.request("GET", "view?limit=1", 200);
     assert_eq!(during["items"][0]["name"], "projects");
@@ -540,7 +563,6 @@ fn cleanup_outlives_the_server_and_browsing_stays_available_until_the_receipt() 
     let found = browser.request("GET", "view?search=keep", 200);
     assert_eq!(found["items"][0]["name"], "keep");
     browser.request("POST", &delete, 423);
-    browser.request("POST", "saved?ids=", 423);
     drop(browser);
     let reopened = Browser::open(&root);
     assert_eq!(reopened.request("GET", "cleanup", 200)["state"], "running");
