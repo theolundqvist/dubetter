@@ -37,7 +37,10 @@ pub enum TimelinePreview {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Status {
     Idle,
-    Running,
+    Running {
+        #[serde(default)]
+        percent: u8,
+    },
     Finished(Receipt),
 }
 

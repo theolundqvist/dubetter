@@ -212,7 +212,7 @@ impl Browser {
     }
 
     fn status(&mut self, scan: &mut Session, request: Request) -> io::Result<()> {
-        self.running = matches!(scan.cleanup_status()?, Status::Running);
+        self.running = matches!(scan.cleanup_status()?, Status::Running { .. });
         let mut state = scan.status()?;
         if state == State::Updated {
             if self.busy() {
@@ -406,7 +406,7 @@ fn handle(
     if path == "/api/cleanup" && request.method() == &Method::Get && get("X-DuBetter") == Some("1")
     {
         let status = scan.cleanup_status()?;
-        if matches!(status, Status::Running) {
+        if matches!(status, Status::Running { .. }) {
             browser.running = true;
         } else if browser.running || matches!(status, Status::Finished(_)) {
             browser.running = false;
@@ -501,7 +501,7 @@ fn handle(
             }
             return json(request, &serde_json::json!({}));
         }
-        if path != "/api/saved" && matches!(scan.cleanup_status()?, Status::Running) {
+        if path == "/api/refresh" && matches!(scan.cleanup_status()?, Status::Running { .. }) {
             return fail(request, 423, "Cleanup already in progress");
         }
         if path == "/api/refresh" {

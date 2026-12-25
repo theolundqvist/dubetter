@@ -356,12 +356,22 @@ fn an_interrupted_cleanup_returns_to_the_collector_and_can_be_retried() {
     let worker = format!("cleanup-worker .*{}", root.display());
     let killed = Command::new("pkill").args(["-9", "-f", &worker]).status();
     assert!(killed.unwrap().success());
-    assert!(
-        browser.receipt()["message"]
-            .as_str()
-            .unwrap()
-            .contains("interrupted")
-    );
+    // The end of a longer, older receipt can survive a kill.
+    let receipt = browser.receipt();
+    let id = receipt["id"].as_str().unwrap();
+    let uid = fs::metadata(tmp.path()).unwrap().uid();
+    let file = fs::read_dir(format!("/tmp/diskbloom-{uid}"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "cleanup"))
+        .find(|path| fs::read_to_string(path).is_ok_and(|text| text.contains(id)))
+        .unwrap();
+    let mut old = fs::OpenOptions::new().append(true).open(file).unwrap();
+    old.write_all(b"older\"}").unwrap();
+    let receipt = browser.receipt();
+    assert!(receipt["message"].as_str().unwrap().contains("interrupted"));
+    let ack = format!("ack?ticket={}", receipt["id"].as_str().unwrap());
+    browser.request("POST", &ack, 200);
     assert!(root.join("archive").exists());
     drop(browser);
     let browser = Browser::open(&root);
@@ -372,6 +382,47 @@ fn an_interrupted_cleanup_returns_to_the_collector_and_can_be_retried() {
     browser.request("POST", &delete, 202);
     assert_eq!(browser.receipt()["success"], true);
     assert!(!root.join("archive").exists());
+}
+
+#[test]
+fn a_second_cleanup_waits_its_turn_and_reports_both() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("work");
+    for dir in ["first", "second", "third", "keep"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        for n in 0..if dir == "first" { 20000 } else { 4000 } {
+            fs::write(root.join(format!("{dir}/{n}")), []).unwrap();
+        }
+    }
+    let _socket = std::os::unix::net::UnixListener::bind(root.join("first/socket")).unwrap();
+    let browser = Browser::open(&root);
+    let signal = |name: &str| {
+        let worker = format!("cleanup-worker .*{}", root.display());
+        let status = Command::new("pkill").args([name, "-f", &worker]).status();
+        assert!(status.unwrap().success());
+    };
+    for name in ["first", "second", "third"] {
+        let id = browser.save(name);
+        let delete = browser.confirm_path(&browser.prepare(id));
+        thread::sleep(Duration::from_secs(3));
+        browser.request("POST", &delete, 202);
+        if name == "first" {
+            signal("-STOP");
+        }
+        assert_eq!(browser.request("GET", "saved", 200), serde_json::json!([]));
+        assert_eq!(browser.request("GET", "cleanup", 200)["state"], "running");
+    }
+    assert!(root.join("second/0").exists() && root.join("third/0").exists());
+    signal("-CONT");
+    let receipt = browser.receipt();
+    let detail = receipt["detail"].as_str().unwrap();
+    assert!(detail.contains("Unix socket"), "{detail}");
+    assert!(!root.join("second").exists() && !root.join("third").exists());
+    assert_eq!(fs::read_dir(root.join("first")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root.join("keep")).unwrap().count(), 4000);
+    let saved = Browser::open(&root).request("GET", "saved", 200);
+    assert_eq!(saved.as_array().unwrap().len(), 1);
+    assert_eq!(saved[0]["name"], "first");
 }
 
 #[test]
@@ -562,7 +613,7 @@ fn cleanup_outlives_the_server_and_browsing_stays_available_until_the_receipt() 
     assert_eq!(browser.request("GET", "saved", 200), serde_json::json!([]));
     let found = browser.request("GET", "view?search=keep", 200);
     assert_eq!(found["items"][0]["name"], "keep");
-    browser.request("POST", &delete, 423);
+    browser.request("POST", &delete, 403);
     drop(browser);
     let reopened = Browser::open(&root);
     assert_eq!(reopened.request("GET", "cleanup", 200)["state"], "running");
@@ -573,7 +624,7 @@ fn cleanup_outlives_the_server_and_browsing_stays_available_until_the_receipt() 
         receipt["message"]
             .as_str()
             .unwrap()
-            .contains("Deleted 1 of 1")
+            .contains("5,003 entries")
     );
     assert!(!root.join("archive").exists());
     assert_eq!(

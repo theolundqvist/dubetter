@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -121,12 +122,16 @@ struct Walk<'a> {
     approved: (i64, i64),
     path: PathBuf,
     entries: u64,
+    bytes: u64,
     removed: Vec<Vec<u8>>,
     kept: usize,
     failed: usize,
     detail: String,
     /// Removing one hard link updates the change time of the others.
     unlinked: HashSet<u64>,
+    total: u64,
+    percent: u8,
+    progress: &'a File,
 }
 
 impl Walk<'_> {
@@ -224,8 +229,16 @@ impl Walk<'_> {
         }
         if item.meta.linked && !item.meta.dir {
             self.unlinked.insert(item.meta.inode);
+        } else {
+            self.bytes += item.meta.bytes;
         }
         self.entries += 1;
+        // The review counts come from the scan, so the folder may hold more by now.
+        let percent = (self.entries * 100 / self.total).min(99) as u8;
+        if percent > self.percent {
+            self.percent = percent;
+            let _ = self.progress.write_at(&[percent], 0);
+        }
         Ok(true)
     }
 
@@ -273,7 +286,7 @@ impl Target {
         }))
     }
 
-    fn remove(&self, walk: &mut Walk) -> bool {
+    fn remove(&self, walk: &mut Walk) {
         let path = Path::new(&self.entry.path);
         let directory = path.parent().unwrap();
         walk.path = directory.to_owned();
@@ -295,7 +308,6 @@ impl Target {
         if gone {
             walk.retire(path);
         }
-        gone
     }
 }
 
@@ -362,59 +374,55 @@ impl Plan {
         self.approved = (time.as_secs() as i64, i64::from(time.subsec_nanos()));
     }
 
-    pub(crate) fn begin(&self, scan: &mut Session) -> io::Result<()> {
+    pub(crate) fn begin(&self, scan: &mut Session, interrupted: bool) -> io::Result<()> {
         let now = Instant::now();
         if self.deadline.is_none_or(|deadline| now < deadline) || now >= self.expires {
             return Err(io::Error::other("Review expired or countdown incomplete"));
         }
-        scan.begin_cleanup(&self.ids, &self.projection(scan.root()))
+        scan.begin_cleanup(&self.ids, &self.projection(scan.root()), interrupted)
     }
 
-    pub(crate) fn execute(self, scan: &mut Session) -> Outcome {
+    pub(crate) fn execute(self, scan: &mut Session, progress: &File) -> Outcome {
         let before = scan.space().ok();
         let directory = scan.root().to_owned();
+        let paths = self.projection(&directory);
         let mut walk = Walk {
             root: &directory,
             mount: self.mount,
             approved: self.approved,
             path: PathBuf::new(),
             entries: 0,
+            bytes: 0,
             removed: Vec::new(),
             kept: 0,
             failed: 0,
             detail: String::new(),
             unlinked: HashSet::new(),
+            total: self.review.removing,
+            percent: 0,
+            progress,
         };
-        let mut deleted = 0;
         for target in &self.targets {
-            deleted += usize::from(target.remove(&mut walk));
+            target.remove(&mut walk);
         }
         let kept = walk.kept + self.review.protected;
         let mut success = walk.failed == 0 && walk.entries > 0;
         let mut message = if walk.entries == 0 {
             "Nothing deleted".to_owned()
-        } else if kept == 0 {
-            format!("Deleted {} of {}", deleted, self.targets.len())
         } else {
             let noun = if walk.entries == 1 {
                 "entry"
             } else {
                 "entries"
             };
-            format!("Deleted {} {noun}", walk.entries)
+            format!(
+                "Deleted {} · {} {noun}",
+                crate::tui::bytes(walk.bytes),
+                crate::tui::number(walk.entries)
+            )
         };
         if kept > 0 {
             message.push_str(&format!(" · kept {kept}"));
-        }
-        if walk.entries > 0
-            && let Some((_, before)) = before
-            && let Ok((_, after)) = scan.space()
-        {
-            let sign = if after >= before { '+' } else { '-' };
-            message.push_str(&format!(
-                " · Free space {sign}{}",
-                crate::tui::bytes(after.abs_diff(before))
-            ));
         }
         let mut detail = walk.detail;
         if walk.kept > 5 {
@@ -424,7 +432,14 @@ impl Plan {
             detail.push_str(reason);
             detail.push('\n');
         }
-        if let Err(e) = scan.finish_cleanup(&walk.removed) {
+        if let Some((_, before)) = before
+            && let Ok((_, after)) = scan.space()
+            && after > before
+        {
+            let gained = crate::tui::bytes(after - before);
+            detail.push_str(&format!("Free space so far: +{gained}\n"));
+        }
+        if let Err(e) = scan.finish_cleanup(&paths, &walk.removed) {
             success = false;
             message.push_str(" · List not saved");
             detail.push_str(&format!("Could not save the remaining selection: {e}"));

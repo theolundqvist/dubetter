@@ -11,7 +11,7 @@ use super::motion::{Phase, ease};
 use super::paint::{
     BG, COLORS, Canvas, Color, FAINT, GOLD, INK, LINE, MINT, Rect, SUB, split_at_width, tail, width,
 };
-use super::{App, Hit, KeyCode, Mode, Popup, SAMPLE, bytes};
+use super::{App, Hit, KeyCode, Mode, Popup, SAMPLE, bytes, number};
 use crate::model::Entry;
 
 const RED: Color = Color(255, 112, 121);
@@ -349,7 +349,13 @@ impl Layout {
                 super::State::Updated => "R: load update",
                 _ => "Indexed",
             };
-            let mut label = format!("{status}  {stamp}");
+            let mut label = if app.deleting && app.cleaned == 100 {
+                "Cleanup finished".to_owned()
+            } else if app.deleting {
+                format!("Cleaning up  {}%", app.cleaned)
+            } else {
+                format!("{status}  {stamp}")
+            };
             if errors > 0 {
                 label.push_str(&format!("  ·  {} skipped", number(errors)));
             } else if room >= 53 && v.capacity > 0 {
@@ -360,7 +366,7 @@ impl Layout {
             }
             label
         };
-        let color = if v.scanning {
+        let color = if v.scanning || app.deleting {
             MINT
         } else if errors != 0 {
             GOLD
@@ -1386,10 +1392,6 @@ impl Layout {
                 c.put(area.x + i, y - 1, '━', LINE.mix(MINT, l));
             }
         }
-        if app.deleting && app.marks.is_empty() && app.anchor.is_none() {
-            c.text(area.x, y, area.w, "Background cleanup", SUB);
-            return;
-        }
         if let Some(range) = app.selection() {
             let count = format!("{} selected", number(range.len() as u64));
             let stop = c.title(area.x, y, area.w, &count, MINT);
@@ -1434,7 +1436,7 @@ impl Layout {
                 start = end;
             }
         }
-        if !app.marks.is_empty() && !app.deleting && self.timeline.is_none() {
+        if !app.marks.is_empty() && self.timeline.is_none() {
             let at = end - 8;
             c.title(at, y, 8, "D Delete", RED);
             zones.key(at, y, 8, 'D');
@@ -1904,16 +1906,6 @@ fn percent(value: u64, total: u64) -> String {
     } else {
         format!("{part:.1}%")
     }
-}
-
-fn number(n: u64) -> String {
-    let mut s = n.to_string();
-    let mut at = s.len();
-    while at > 3 {
-        at -= 3;
-        s.insert(at, ',');
-    }
-    s
 }
 
 fn count(n: u64, thing: &str) -> String {
