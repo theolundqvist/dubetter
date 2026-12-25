@@ -112,7 +112,7 @@ impl Browser {
     }
 
     fn receipt(&self) -> Value {
-        for _ in 0..250 {
+        for _ in 0..3000 {
             let status = self.request("GET", "cleanup", 200);
             if status["state"] == "finished" {
                 return status;

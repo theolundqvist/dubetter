@@ -854,7 +854,23 @@ impl App {
         true
     }
 
-    fn collect(&mut self, toggle: bool) -> io::Result<()> {
+    /// Whether Backspace would take the current selection out of the collector.
+    fn collected(&self) -> bool {
+        let marked = |id| self.marks.iter().any(|e| e.id == id);
+        match self.selection() {
+            Some(range) => {
+                let offset = self.here.query.offset;
+                let rows = self.view.items.iter().enumerate();
+                range.len() <= self.marks.len()
+                    && rows
+                        .filter(|(i, _)| range.contains(&(offset + i)))
+                        .all(|(_, e)| marked(e.id))
+            }
+            None => self.selected().is_some_and(|e| marked(e.id)),
+        }
+    }
+
+    fn collect(&mut self) -> io::Result<()> {
         let range = self.selection();
         self.anchor = None;
         if !self.marks_loaded {
@@ -897,6 +913,11 @@ impl App {
                 };
                 &page.items[..]
             };
+            if rows.iter().all(|e| ids.contains(&e.id)) {
+                ids.retain(|id| rows.iter().all(|e| e.id != *id));
+                self.save_marks(Some(ids), Phase::Undo);
+                return Ok(());
+            }
             ids.extend(rows.iter().map(|e| e.id));
             !self.marks.is_empty() || !self.here.query.search.is_empty()
         } else {
@@ -904,10 +925,8 @@ impl App {
                 return Ok(());
             };
             if let Some(pos) = ids.iter().position(|&old| old == id) {
-                if toggle || self.review {
-                    ids.remove(pos);
-                    self.save_marks(Some(ids), Phase::Undo);
-                }
+                ids.remove(pos);
+                self.save_marks(Some(ids), Phase::Undo);
                 return Ok(());
             }
             if self.here.query.older_than.is_some() && id == self.view.current.id {
@@ -1432,7 +1451,7 @@ impl App {
             _ if matches!(self.popup, Some(Popup::Help | Popup::Report(_))) => {}
             Char('y' | 'Y') => self.copy(key == Char('Y')),
             Char('o') => self.show_in_manager(),
-            Backspace => self.collect(false)?,
+            Backspace => self.collect()?,
             Char('p') => self.reveal()?,
             Enter | Right | Char('l') if self.popup.is_some() => {
                 if self.selected().is_some_and(|e| e.dir) {
@@ -1619,7 +1638,7 @@ impl App {
         }
         if mouse.kind == Down(MouseButton::Right) {
             if matches!(hit, Some(Hit::Row(_) | Hit::Mark(_) | Hit::Arc(_))) {
-                self.collect(true)?;
+                self.collect()?;
             }
         } else if matches!(
             mouse.kind,
@@ -1639,7 +1658,7 @@ impl App {
             match hit {
                 Some(Hit::Seek(i)) => self.cursor_mut().index = i,
                 _ if matches!(mouse.kind, Drag(_)) => {}
-                Some(Hit::Mark(_)) => self.collect(true)?,
+                Some(Hit::Mark(_)) => self.collect()?,
                 Some(Hit::Row(_) | Hit::Arc(_)) => self.open()?,
                 Some(Hit::Go(id)) => self.visit(id)?,
                 Some(Hit::Up) => self.parent()?,

@@ -1570,6 +1570,11 @@ impl Layout {
             "Select"
         };
         let backspace = if c.w < 28 { "⌫" } else { "Backspace" };
+        let collect = if app.collected() {
+            "Uncollect"
+        } else {
+            "Collect"
+        };
         let manager = app.manager.unwrap_or_default();
         let copy = if SAMPLE { "Select path" } else { "Copy path" };
         let copy_all = if SAMPLE { "Select paths" } else { "Copy paths" };
@@ -1595,7 +1600,7 @@ impl Layout {
                 ("o", manager, Char('o')),
                 (
                     "Backspace",
-                    if app.review { "Remove" } else { "Collect" },
+                    if app.review { "Remove" } else { collect },
                     Backspace,
                 ),
             ],
@@ -1608,7 +1613,7 @@ impl Layout {
             None if app.anchor.is_some() => &[
                 (
                     if c.w >= 30 { "Backspace" } else { "⌫" },
-                    if app.review { "Remove" } else { "Collect" },
+                    if app.review { "Remove" } else { collect },
                     Backspace,
                 ),
                 ("Esc", "Cancel", Esc),
@@ -1626,7 +1631,7 @@ impl Layout {
             None if c.w < 55 => &[
                 age,
                 ("v", select, Char('v')),
-                (backspace, "Collect", Backspace),
+                (backspace, collect, Backspace),
                 ("C", "Review", Char('c')),
                 ("?", "Help", Char('?')),
                 ("q", "Quit", Char('q')),
@@ -1637,7 +1642,7 @@ impl Layout {
                 ("←", "Inner", Left),
                 ("→", "Outer", Right),
                 age,
-                ("Backspace", "Collect", Backspace),
+                ("Backspace", collect, Backspace),
                 ("C", "Review", Char('c')),
                 ("Tab", "List", Tab),
                 ("i", "Details", Char('i')),
@@ -1649,7 +1654,7 @@ impl Layout {
             None => &[
                 ("↵", "Open", Enter),
                 ("v", select, Char('v')),
-                ("Backspace", "Collect", Backspace),
+                ("Backspace", collect, Backspace),
                 age,
                 ("V", "View", Char('V')),
                 ("/", "Find", Char('/')),
@@ -1946,7 +1951,7 @@ const HELP: &[(&str, &str)] = &[
         "v  or  Shift+↑↓",
         "Select a range · ↑ ↓ or k j extend · v or Esc cancels",
     ),
-    ("Backspace", "Collect · remove from the list in review"),
+    ("Backspace", "Collect or uncollect"),
     (
         "C",
         if SAMPLE {

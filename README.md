@@ -79,7 +79,7 @@ Press **`f`** in the terminal or browser to preview older files. The timeline ru
 | Sort / reverse | `s` / `r` |
 | Inspect selection / current folder | `i` / `I` |
 | Refresh | `R` |
-| Collect / remove in review | `Backspace` |
+| Collect / uncollect | `Backspace` |
 | Review / clear the list in review (keep files) | `c` / `x` |
 | Review permanent deletion / last outcome | `d` / `e` |
 | Help / quit | `?` / `q` |
@@ -96,7 +96,7 @@ In the browser, focus the explorer first. If your browser reserves a shortcut, u
 
 The chart and ranked list stay linked. Follow a large slice, search recursively for a name, or tap a breadcrumb to return to an earlier folder. Right-click a sector or row to toggle it in the collector.
 
-**Backspace collects.** To collect several rows, press `v` and move, or start with Shift+↑ or Shift+↓. Move back toward the first row to shrink the range. Backspace adds the highlighted rows together; Esc cancels. In review, Backspace removes the highlighted items and `x` clears the list. Neither touches the files.
+**Backspace collects, and pressing it again uncollects.** To collect several rows, press `v` and move, or start with Shift+↑ or Shift+↓. Move back toward the first row to shrink the range. Backspace adds the highlighted rows together, or removes them if all are already collected; Esc cancels. In review, Backspace removes the highlighted items and `x` clears the list. Neither touches the files.
 
 Collecting a folder replaces its collected children. The signed change shows how much the total changed, not how much space was freed. Reopen the same scan folder in either interface to pick up your list. Only collected paths and their file identities are saved in your private state directory.
 
