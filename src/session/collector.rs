@@ -161,7 +161,10 @@ impl Session {
     fn read_saved(&self, file: &StateFile) -> io::Result<Saved> {
         let mut saved = file.read(&self.root)?;
         if !saved.deleting.is_empty()
-            && !matches!(self.cleanup_status()?, super::cleanup::Status::Running)
+            && !matches!(
+                self.cleanup_status()?,
+                super::cleanup::Status::Running { .. }
+            )
         {
             saved.reclaim();
         }
@@ -175,11 +178,15 @@ impl Session {
         }
     }
 
-    pub(crate) fn begin_cleanup(&mut self, ids: &[u32], paths: &[Vec<u8>]) -> io::Result<()> {
+    pub(crate) fn begin_cleanup(
+        &mut self,
+        ids: &[u32],
+        paths: &[Vec<u8>],
+        interrupted: bool,
+    ) -> io::Result<()> {
         let file = StateFile::open(&self.root, true)?.unwrap();
         let mut saved = file.read(&self.root)?;
-        if !saved.deleting.is_empty() {
-            // The previous cleanup was interrupted.
+        if interrupted && !saved.deleting.is_empty() {
             saved.reclaim();
             file.write(&saved)?;
         }
@@ -191,16 +198,25 @@ impl Session {
         if deleting.len() != paths.len() {
             return Err(changed());
         }
-        saved.deleting = deleting;
+        saved.deleting.extend(deleting);
         saved.marks = marks;
         file.write(&saved)
     }
 
-    pub(crate) fn finish_cleanup(&mut self, removed: &[Vec<u8>]) -> io::Result<()> {
+    pub(crate) fn finish_cleanup(
+        &mut self,
+        paths: &[Vec<u8>],
+        removed: &[Vec<u8>],
+    ) -> io::Result<()> {
         let file = StateFile::open(&self.root, true)?.unwrap();
         let mut saved = file.read(&self.root)?;
+        let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut saved.deleting)
+            .into_iter()
+            .partition(|m| paths.contains(&m.path));
+        saved.deleting = done;
         saved.deleting.retain(|m| !removed.contains(&m.path));
         saved.reclaim();
+        saved.deleting = waiting;
         file.write(&saved)
     }
 
@@ -337,7 +353,9 @@ impl Session {
         {
             return Err(changed());
         }
-        let marks = self.read_marks()?;
+        let root = CheckedRoot::open(&self.root, self.identity)?;
+        let mut marks = self.read_marks()?;
+        marks.retain(|m| root.stamp(&m.path).is_ok_and(|stamp| stamp == m.stamp));
         if marks.len() != ids.len() {
             return Err(changed());
         }
@@ -345,7 +363,6 @@ impl Session {
         if selected.len() != ids.len() {
             return Err(changed());
         }
-        let root = CheckedRoot::open(&self.root, self.identity)?;
         let mut entries = Vec::with_capacity(ids.len());
         let mut expected: HashMap<_, _> = marks.into_iter().map(|m| (m.path, m.stamp)).collect();
         for (entry, path) in selected {

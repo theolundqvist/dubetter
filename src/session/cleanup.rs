@@ -9,7 +9,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufReader, ErrorKind, Seek, Write};
 use std::net::Shutdown;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -145,12 +145,8 @@ pub(crate) struct Receipt {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Status {
     Idle,
-    Running,
+    Running { percent: u8 },
     Finished(Receipt),
-}
-
-fn busy() -> io::Error {
-    io::Error::other("Cleanup already in progress")
 }
 
 impl Session {
@@ -204,22 +200,43 @@ impl Session {
         Ok(None)
     }
 
+    fn held(&self, extension: &str) -> io::Result<bool> {
+        let file = match self.job_file(extension, false) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    fn progress(&self) -> Status {
+        let mut percent = [0];
+        if let Ok(file) = self.job_file("progress", false) {
+            let _ = file.read_at(&mut percent, 0);
+        }
+        Status::Running {
+            percent: percent[0],
+        }
+    }
+
     pub fn cleanup_status(&self) -> io::Result<Status> {
+        // A waiting cleanup takes the cleanup lock before it lets go of this one.
+        if self.held("queued")? {
+            return Ok(self.progress());
+        }
         let file = match self.job_file("cleanup", false) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Status::Idle),
             result => result?,
         };
         match file.try_lock_shared() {
-            Err(TryLockError::WouldBlock) => return Ok(Status::Running),
+            Err(TryLockError::WouldBlock) => return Ok(self.progress()),
             Err(TryLockError::Error(e)) => return Err(e),
             Ok(()) => {}
         }
-        if file.metadata()?.len() == 0 {
-            return Ok(Status::Idle);
-        }
-        Ok(Status::Finished(serde_json::from_reader(BufReader::new(
-            file,
-        ))?))
+        Ok(unread(&file)?.map_or(Status::Idle, Status::Finished))
     }
 
     pub fn ack_cleanup(&self, id: &str) -> io::Result<()> {
@@ -229,13 +246,33 @@ impl Session {
             Err(TryLockError::WouldBlock) => return Ok(()),
             Err(TryLockError::Error(e)) => return Err(e),
         }
-        if file.metadata()?.len() > 0
-            && serde_json::from_reader::<_, Receipt>(BufReader::new(&file))?.id == id
-        {
+        if unread(&file)?.is_some_and(|receipt| receipt.id == id) {
             file.set_len(0)?;
         }
         Ok(())
     }
+}
+
+fn unread(file: &File) -> io::Result<Option<Receipt>> {
+    // A worker killed while saving can leave the end of a longer, older receipt behind.
+    let mut receipts = serde_json::Deserializer::from_reader(BufReader::new(file)).into_iter();
+    Ok(receipts.next().transpose()?)
+}
+
+fn after(mut receipt: Receipt, earlier: Option<&Receipt>) -> Receipt {
+    if let Some(earlier) = earlier {
+        if !earlier.success {
+            receipt.success = false;
+            receipt.message.push_str(" · check earlier cleanup");
+        }
+        if !receipt.detail.is_empty() {
+            receipt.detail.push_str("\n\n");
+        }
+        receipt
+            .detail
+            .push_str(&format!("Earlier: {}\n{}", earlier.message, earlier.detail));
+    }
+    receipt
 }
 
 fn record(file: &mut File, receipt: &Receipt) -> io::Result<()> {
@@ -306,38 +343,54 @@ pub(crate) fn worker(
         }
     }
     let mut file = scan.job_file("cleanup", true)?;
-    if let Err(e) = file.try_lock() {
-        return reply::<()>(
-            input.get_mut(),
-            Err(match e {
-                TryLockError::WouldBlock => busy(),
-                TryLockError::Error(e) => e,
-            }),
-        );
-    }
-    let mut receipt = Receipt {
-        id: nonce()?,
-        success: false,
-        message: "Cleanup interrupted · check the selection".into(),
-        detail: "Some files may already be gone. Review the remaining paths before deleting again."
-            .into(),
+    let queued = scan.job_file("queued", true)?;
+    let waiting = match file.try_lock() {
+        Ok(()) => false,
+        Err(TryLockError::WouldBlock) => true,
+        Err(TryLockError::Error(e)) => return reply::<()>(input.get_mut(), Err(e)),
     };
-    record(&mut file, &receipt)?;
-    if let Err(e) = plan.begin(&mut scan) {
-        file.set_len(0)?;
-        return reply::<()>(input.get_mut(), Err(e));
+    if waiting {
+        // Already held means another cleanup is waiting too, which protects this one as well.
+        // A status check holds the lock only for a moment, so it is worth retrying.
+        while queued.try_lock().is_err() && !scan.held("queued")? {}
     }
-    if let Err(e) = scan.call::<()>(Request::Hide) {
-        file.set_len(0)?;
+    let started = (|| {
+        let interrupted = !waiting && !scan.held("queued")?;
+        plan.begin(&mut scan, interrupted)?;
+        scan.call::<()>(Request::Hide)
+    })();
+    if let Err(e) = started {
         return reply::<()>(input.get_mut(), Err(e));
     }
     // Only the explicit Start message commits the job; the UI may exit after this point.
     let _ = reply(input.get_mut(), Ok(()));
     drop(input);
-    let outcome = plan.execute(&mut scan);
-    receipt.success = outcome.success;
-    receipt.message = outcome.message;
-    receipt.detail = outcome.detail;
+    if waiting {
+        queued.lock()?;
+        file.lock()?;
+    }
+    // Nobody has seen this result yet.
+    let earlier = unread(&file).unwrap_or_default();
+    let progress = scan.job_file("progress", true)?;
+    progress.write_all_at(&[0], 0)?;
+    drop(queued);
+    let id = nonce()?;
+    let interrupted = Receipt {
+        id: id.clone(),
+        success: false,
+        message: "Cleanup interrupted · check the selection".into(),
+        detail: "Some files may already be gone. Review the remaining paths before deleting again."
+            .into(),
+    };
+    record(&mut file, &after(interrupted, earlier.as_ref()))?;
+    let outcome = plan.execute(&mut scan, &progress);
+    let finished = Receipt {
+        id,
+        success: outcome.success,
+        message: outcome.message,
+        detail: outcome.detail,
+    };
+    let mut receipt = after(finished, earlier.as_ref());
     let mut renewal = None;
     let refresh = scan
         .call::<()>(Request::Settle(outcome.removed))

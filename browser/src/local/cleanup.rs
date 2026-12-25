@@ -80,7 +80,7 @@ impl Plan {
             return Err(io::Error::other("Review expired or countdown incomplete"));
         }
         let result: Status = self.job.post(&format!("delete?ticket={}", self.ticket))?;
-        if !matches!(result, Status::Running) {
+        if !matches!(result, Status::Running { .. }) {
             return Err(io::Error::other("Cleanup did not start"));
         }
         Ok(())

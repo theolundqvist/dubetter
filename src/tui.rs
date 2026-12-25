@@ -167,6 +167,7 @@ struct App {
     marks: Vec<Entry>,
     marks_loaded: bool,
     deleting: bool,
+    cleaned: u8,
     outcome: Option<Outcome>,
     review: bool,
     review_cursor: Cursor,
@@ -213,6 +214,7 @@ impl App {
             marks: Vec::new(),
             marks_loaded: false,
             deleting: false,
+            cleaned: 0,
             outcome: None,
             review: false,
             review_cursor: Cursor::default(),
@@ -950,15 +952,13 @@ impl App {
     }
 
     fn begin_delete(&mut self) {
-        if self.deleting {
-            self.notify("Cleanup in progress · delete these when it finishes");
-            return;
-        }
+        // Collected items may have been moved or deleted elsewhere since.
+        self.restore_marks();
         if !self.marks_loaded {
-            self.restore_marks();
             return;
         }
         if self.marks.is_empty() {
+            self.notify("Nothing collected · Backspace collects");
             return;
         }
         let ids = self.mark_ids();
@@ -1027,6 +1027,7 @@ impl App {
         match plan.start() {
             Ok(()) => {
                 self.deleting = true;
+                self.cleaned = 0;
                 self.outcome = None;
                 let reflow = kept.len() < self.marks.len();
                 self.marks.retain(|e| kept.contains_key(&e.id));
@@ -1051,14 +1052,31 @@ impl App {
         true
     }
 
+    /// Progress only. The result waits until the review closes.
+    fn poll_progress(&mut self) -> bool {
+        if !self.deleting {
+            return false;
+        }
+        let percent = match self.scan.cleanup_status() {
+            Ok(Status::Running { percent }) => percent,
+            Ok(_) => 100,
+            Err(_) => return false,
+        };
+        std::mem::replace(&mut self.cleaned, percent) != percent
+    }
+
     fn poll_cleanup(&mut self) -> bool {
         let was_running = self.deleting;
         let status = self.scan.cleanup_status();
-        self.deleting = matches!(status, Ok(Status::Running));
-        let reload = was_running || matches!(status, Ok(Status::Running | Status::Finished(_)));
+        self.deleting = matches!(status, Ok(Status::Running { .. }));
+        let reload =
+            was_running || matches!(status, Ok(Status::Running { .. } | Status::Finished(_)));
         match status {
-            Ok(Status::Running) if was_running => return false,
-            Ok(Status::Running) => {
+            Ok(Status::Running { percent }) if was_running => {
+                return std::mem::replace(&mut self.cleaned, percent) != percent;
+            }
+            Ok(Status::Running { percent }) => {
+                self.cleaned = percent;
                 self.outcome = None;
             }
             Ok(Status::Finished(receipt)) => {
@@ -1634,6 +1652,16 @@ impl App {
     }
 }
 
+pub(crate) fn number(n: u64) -> String {
+    let mut s = n.to_string();
+    let mut at = s.len();
+    while at > 3 {
+        at -= 3;
+        s.insert(at, ',');
+    }
+    s
+}
+
 pub(crate) fn bytes(value: u64) -> String {
     let mut size = value as f64;
     for unit in ["B", "KB", "MB", "GB", "TB", "PB", "EB"] {
@@ -1796,7 +1824,7 @@ impl Screen {
             if app.timeline.is_some() {
                 app.refresh_timeline(now);
             } else if app.reviewing_delete() {
-                self.dirty |= app.deadline().is_some();
+                self.dirty |= app.poll_progress() || app.deadline().is_some();
             } else if app.deleting && app.poll_cleanup() {
                 self.dirty = true;
             } else if app.view.scanning && app.anchor.is_none() {

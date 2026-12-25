@@ -1,6 +1,6 @@
 [package]
 name = "dubetter"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 description = "Explore disk usage with a zoomable sunburst in your terminal or browser"
 repository = "https://github.com/theolundqvist/dubetter"
